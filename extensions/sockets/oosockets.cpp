@@ -61,6 +61,7 @@
  */
 
 #include <string>
+#include <algorithm>
 #include <vector>
 #include <cstring>
 #include <cctype>
@@ -68,6 +69,7 @@
 #include <cerrno>
 #include <chrono>
 #include <mutex>
+#include <thread>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -193,6 +195,10 @@ struct Sock : PeerCheck
     std::atomic<bool> closing{false};  // close has started (UDP: a recv it
                                        // wakes must not read as a datagram)
     bool connected = false;      // UDP: connect was made
+    // ServerSocket~receiveBufferSize and sendBufferSize, as set (0: not set):
+    // for the sockets it accepts (macOS does not pass the listener's on).
+    std::atomic<int> rcvSize{0};
+    std::atomic<int> sndSize{0};
     // MulticastSocket: other sockets may share the port; on macOS, an
     // IPv4 socket on the same port that sends to IPv4 groups for an IPv6
     // one (see "MulticastSocket"), and the options it is to send with.
@@ -201,14 +207,58 @@ struct Sock : PeerCheck
     int mcTtl = 1;
     int mcLoop = 1;
     unsigned mcIf = 0;
+    // NetBSD (see "MulticastSocket", MCAST_SPLIT): split, fd takes IPv6 only
+    // and the helper, made with it, all of IPv4; only, once connected, the
+    // one of the two the peer is on (4 the helper, 6 fd; 0 both are read);
+    // filter, the datagrams of a group not joined here are dropped; groups,
+    // those joined (4 or 16 bytes each, as often as joined), under mu.
+    bool split = false;
+    int only = 0;
+    bool filter = false;
+    std::vector<std::string> groups;
     // TCP connect in progress (socket_connect, socket_connect_more)
     std::vector<struct sockaddr_storage> addrs;
     std::vector<socklen_type> addrLens;
     size_t nextAddr = 0;
-    sock_t trying = BAD_SOCKET;
+    std::vector<sock_t> trying;  // the attempts under way (see connectStep)
+    std::chrono::steady_clock::time_point nextStart;  // when the next address may be tried
     int connectErr = 0;
     Sock(sock_t f) : fd(f) { }
 };
+
+// NetBSD: a socket bound to every address also gets the datagrams of the
+// groups that other sockets on its port joined, and a socket of IPv6 that
+// takes IPv4 is not told where an IPv4 datagram was sent to (measured:
+// probes/platforms, B). So there a MulticastSocket without an address is
+// two sockets from the start: fd takes IPv6 only, and the helper, on the
+// same port, all of IPv4 (groups, and what is sent to the port alone); each
+// asks the system for every datagram's destination, and receive drops the
+// datagrams of a group that was not joined on this MulticastSocket. A
+// MulticastSocket with an address is one socket, and drops them the same
+// way: MCAST_FILTER. FreeBSD 14 needs only that, for IPv6 groups: there a
+// socket of IPv6 gets the IPv6 groups other sockets on its port joined,
+// and is told where a datagram was sent to (measured: platforms.yml,
+// test_only_the_ipv6_groups_joined). (OOSOCKETS_MCAST_SPLIT: to compile
+// all of this elsewhere, for a check.)
+#if defined(__NetBSD__) || defined(OOSOCKETS_MCAST_SPLIT)
+  #define MCAST_SPLIT 1
+#endif
+#if defined(MCAST_SPLIT) || defined(__FreeBSD__)
+  #define MCAST_FILTER 1
+#endif
+
+// The socket a connected UDPSocket's peer is on: fd, or the IPv4 half of
+// a MulticastSocket in two (MCAST_SPLIT).
+static sock_t peerSocket(Sock *s)
+{
+#ifdef MCAST_SPLIT
+    if (s->only == 4 && s->helper != BAD_SOCKET)
+    {
+        return s->helper;
+    }
+#endif
+    return s->fd;
+}
 
 
 /*----------------------------------------------------------------------------*/
@@ -243,6 +293,7 @@ static ErrInfo errInfo(int code)
         case WSAENOTSOCK:      return {"ENOTSOCK",      "socket is closed"};
         case WSAEINVAL:        return {"EINVAL",        "invalid argument"};
         case WSAEMSGSIZE:      return {"EMSGSIZE",      "message too long"};
+        case WSAENOPROTOOPT:   return {"ENOPROTOOPT",   "option not supported"};
     }
 #else
     switch (code)
@@ -263,6 +314,7 @@ static ErrInfo errInfo(int code)
         case ENOTSOCK:      return {"ENOTSOCK",      "socket is closed"};
         case EINVAL:        return {"EINVAL",        "invalid argument"};
         case EMSGSIZE:      return {"EMSGSIZE",      "message too long"};
+        case ENOPROTOOPT:   return {"ENOPROTOOPT",   "option not supported"};
     }
 #endif
     return {"", nullptr};
@@ -586,7 +638,12 @@ static void schSayGoodbye(Sock *s, Sch *c);
   #define TLS_BY_SCHANNEL(s) false
 #endif
 
-static void closeSock(Sock *s)
+// How a socket is closed. CLOSE_NORMAL: TLS says goodbye, and the system
+// goes on sending what it has. CLOSE_ABORT (Socket~abort): the connection
+// is reset at once, nothing more is sent, not even TLS's goodbye.
+enum CloseMode { CLOSE_NORMAL, CLOSE_ABORT };
+
+static void closeSock(Sock *s, CloseMode mode = CLOSE_NORMAL)
 {
     if (s == nullptr)
     {
@@ -594,15 +651,30 @@ static void closeSock(Sock *s)
     }
     s->closing = true;
     std::lock_guard<std::mutex> guard(s->mu);
-    if (s->trying != BAD_SOCKET)
+    for (sock_t t : s->trying)
     {
-        closesock(s->trying);
-        s->trying = BAD_SOCKET;
+        closesock(t);
     }
+    s->trying.clear();
     if (s->helper != BAD_SOCKET)
     {
         closesock(s->helper);
         s->helper = BAD_SOCKET;
+    }
+    if (s->fd != BAD_SOCKET && mode == CLOSE_ABORT)
+    {
+        // SO_LINGER on, zero seconds: close drops what is still to be sent
+        // and resets the connection. No shutdown before it: that would send
+        // the end of the stream first, and the peer could read it as a
+        // normal close. (A wait in another activity ends with its slice.)
+        struct linger l;
+        memset(&l, 0, sizeof(l));
+        l.l_onoff = 1;
+        l.l_linger = 0;
+        setsockopt(s->fd, SOL_SOCKET, SO_LINGER, (const char *)&l, sizeof(l));
+        closesock(s->fd);
+        s->fd = BAD_SOCKET;
+        return;
     }
     if (s->fd != BAD_SOCKET)
     {
@@ -3929,21 +4001,123 @@ static RexxArrayObject tlsSend(RexxMethodContext *context, Sock *s, const char *
 /* Socket                                                                     */
 /*----------------------------------------------------------------------------*/
 
-// One step of a connect: tries the addresses in turn, waiting SLICE_MS at
-// most. "OK" (the Sock has its socket), "AGAIN" and the seconds left,
-// "TIMEOUT", or the last address's error.
+// A host's addresses are tried as RFC 8305 ("Happy Eyeballs") says, so that
+// an address that does not answer (a broken IPv6 route, typically) neither
+// spends the connectTimeout nor makes the program wait for the system's own
+// timeout before the next one is tried: the families alternate, in the
+// resolver's order (interleave); an attempt that has neither succeeded nor
+// failed after ATTEMPT_DELAY_MS is left under way and the next address is
+// tried as well; an attempt that fails makes the next one start at once;
+// the first connection made wins, and the others are closed.
+static const int ATTEMPT_DELAY_MS = 250;     // RFC 8305, section 5
+
+// The addresses of each family in the resolver's order, the families
+// alternating, the first address's family first (RFC 8305, section 4).
+static void interleave(std::vector<struct sockaddr_storage> &addrs, std::vector<socklen_type> &lens)
+{
+    if (addrs.size() < 3)
+    {
+        return;
+    }
+    int first = addrs[0].ss_family;
+    std::vector<size_t> same, other, order;
+    for (size_t i = 0; i < addrs.size(); i++)
+    {
+        (addrs[i].ss_family == first ? same : other).push_back(i);
+    }
+    for (size_t i = 0; i < same.size() || i < other.size(); i++)
+    {
+        if (i < same.size())
+        {
+            order.push_back(same[i]);
+        }
+        if (i < other.size())
+        {
+            order.push_back(other[i]);
+        }
+    }
+    std::vector<struct sockaddr_storage> a;
+    std::vector<socklen_type> l;
+    for (size_t i : order)
+    {
+        a.push_back(addrs[i]);
+        l.push_back(lens[i]);
+    }
+    addrs.swap(a);
+    lens.swap(l);
+}
+
+// A socket connected to itself: its own address and port are its peer's. TCP
+// allows it (a "simultaneous open"), and it happens when nobody listens on
+// the port and the system gives the connecting socket that very port as its
+// own. NetBSD does, for a connection to ::1 and the port an IPv4 server has
+// just been given (measured, Platforms: a TLSSocket to "localhost" made its
+// handshake with itself, "unexpected message"); Linux now and then, for
+// ports in its range. Such a connection is nobody's: connection refused.
+static bool connectedToItself(sock_t fd)
+{
+    struct sockaddr_storage me, peer;
+    socklen_type meLen = sizeof(me), peerLen = sizeof(peer);
+    memset(&me, 0, sizeof(me));
+    memset(&peer, 0, sizeof(peer));
+    if (getsockname(fd, (struct sockaddr *)&me, &meLen) != 0 || getpeername(fd, (struct sockaddr *)&peer, &peerLen) != 0)
+    {
+        return false;
+    }
+    if (me.ss_family != peer.ss_family)
+    {
+        return false;
+    }
+    if (me.ss_family == AF_INET)
+    {
+        const struct sockaddr_in *a = (const struct sockaddr_in *)&me, *b = (const struct sockaddr_in *)&peer;
+        return a->sin_port == b->sin_port && a->sin_addr.s_addr == b->sin_addr.s_addr;
+    }
+    if (me.ss_family == AF_INET6)
+    {
+        const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)&me, *b = (const struct sockaddr_in6 *)&peer;
+        return a->sin6_port == b->sin6_port && memcmp(&a->sin6_addr, &b->sin6_addr, sizeof(a->sin6_addr)) == 0;
+    }
+    return false;
+}
+
+static int refusedError()
+{
+#ifdef _WIN32
+    return WSAECONNREFUSED;
+#else
+    return ECONNREFUSED;
+#endif
+}
+
+// The attempts under way are given up, but for keep (the one that won).
+static void endAttempts(Sock *s, sock_t keep = BAD_SOCKET)
+{
+    std::lock_guard<std::mutex> guard(s->mu);
+    for (sock_t t : s->trying)
+    {
+        if (t != keep)
+        {
+            closesock(t);
+        }
+    }
+    s->trying.clear();
+}
+
+// One step of a connect, SLICE_MS at most: "OK" (the Sock has its socket),
+// "AGAIN" and the seconds left, "TIMEOUT" (the deadline is for the whole
+// connect), or the error of the address that failed last.
 static RexxArrayObject connectStep(RexxMethodContext *context, Sock *s, double timeout)
 {
     bool hasDeadline = timeout >= 0;
     Clock::time_point deadline = deadlineFrom(hasDeadline ? timeout : 0);
+    Clock::time_point sliceEnd = Clock::now() + std::chrono::milliseconds(SLICE_MS);
     for (;;)
     {
-        if (s->trying == BAD_SOCKET)
+        // The next address: at once if nothing is under way, else when the
+        // last attempt has had its ATTEMPT_DELAY_MS.
+        while (s->nextAddr < s->addrs.size() && (s->trying.empty() || Clock::now() >= s->nextStart))
         {
-            if (s->nextAddr >= s->addrs.size())
-            {
-                return errorResult(context, s->connectErr);
-            }
             size_t i = s->nextAddr++;
             const struct sockaddr *sa = (const struct sockaddr *)&s->addrs[i];
             sock_t fd = socket(sa->sa_family, SOCK_STREAM, IPPROTO_TCP);
@@ -3956,6 +4130,13 @@ static RexxArrayObject connectStep(RexxMethodContext *context, Sock *s, double t
             setBlocking(fd, false);
             if (connect(fd, sa, s->addrLens[i]) == 0)
             {
+                if (connectedToItself(fd))
+                {
+                    s->connectErr = refusedError();
+                    closesock(fd);
+                    continue;
+                }
+                endAttempts(s);
                 s->fd = fd;
                 return statusResult(context, "OK");
             }
@@ -3966,42 +4147,125 @@ static RexxArrayObject connectStep(RexxMethodContext *context, Sock *s, double t
                 closesock(fd);
                 continue;
             }
-            s->trying = fd;
+            {
+                std::lock_guard<std::mutex> guard(s->mu);
+                s->trying.push_back(fd);
+            }
+            s->nextStart = Clock::now() + std::chrono::milliseconds(ATTEMPT_DELAY_MS);
         }
-        int err = 0;
-        int w = waitSlice(s->trying, POLLOUT, hasDeadline, deadline, &err);
-        if (w == 2)
+        if (s->trying.empty())
+        {
+            return errorResult(context, s->connectErr);      // every address failed
+        }
+
+        // Wait for any of the attempts: until the slice ends, the deadline,
+        // or the time to try the next address.
+        Clock::time_point now = Clock::now();
+        Clock::time_point until = sliceEnd;
+        if (hasDeadline && deadline < until)
+        {
+            until = deadline;
+        }
+        if (s->nextAddr < s->addrs.size() && s->nextStart < until)
+        {
+            until = s->nextStart;
+        }
+        long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(until - now).count();
+        if (until > now && ms < 1)
+        {
+            ms = 1;
+        }
+        if (ms < 0)
+        {
+            ms = 0;
+        }
+        std::vector<struct pollfd> p(s->trying.size());
+        for (size_t i = 0; i < p.size(); i++)
+        {
+            p[i].fd = s->trying[i];
+            p[i].events = POLLOUT;
+            p[i].revents = 0;
+        }
+        int rc = pollsock(p.data(), (unsigned long)p.size(), (int)ms);
+        if (rc < 0)
+        {
+            int e = lastError();
+            if (interrupted(e))
+            {
+                return statusResult(context, "AGAIN", context->DoubleToObject(secondsLeft(hasDeadline, deadline)));
+            }
+            endAttempts(s);
+            return errorResult(context, e);
+        }
+        if (rc > 0)
+        {
+            bool failed = false;
+            for (size_t i = 0; i < p.size(); i++)
+            {
+                if (p[i].revents == 0)
+                {
+                    continue;
+                }
+                int soerr = 0;
+                socklen_type len = sizeof(soerr);
+                if (getsockopt(p[i].fd, SOL_SOCKET, SO_ERROR, (char *)&soerr, &len) != 0)
+                {
+                    soerr = lastError();
+                }
+                if (soerr == 0)
+                {
+                    // No error: connected, if the socket has a peer (a
+                    // system may wake the wait early, or report a failure
+                    // without its error).
+                    struct sockaddr_storage peer;
+                    socklen_type peerLen = sizeof(peer);
+                    if (getpeername(p[i].fd, (struct sockaddr *)&peer, &peerLen) != 0)
+                    {
+                        if ((p[i].revents & (POLLERR | POLLHUP | POLLNVAL)) == 0)
+                        {
+                            continue;                        // still on its way
+                        }
+                        soerr = lastError();
+                    }
+                    else if (connectedToItself(p[i].fd))
+                    {
+                        soerr = refusedError();
+                    }
+                }
+                if (soerr == 0)
+                {
+                    endAttempts(s, p[i].fd);                 // the first connection made wins
+                    s->fd = p[i].fd;
+                    return statusResult(context, "OK");
+                }
+                s->connectErr = soerr;
+                failed = true;
+                std::lock_guard<std::mutex> guard(s->mu);
+                closesock(p[i].fd);
+                s->trying.erase(std::find(s->trying.begin(), s->trying.end(), p[i].fd));
+            }
+            if (failed)
+            {
+                s->nextStart = Clock::now();                 // the next address at once
+            }
+            continue;
+        }
+        now = Clock::now();
+        if (hasDeadline && now >= deadline)
+        {
+            endAttempts(s);
+            return statusResult(context, "TIMEOUT");
+        }
+        if (now >= sliceEnd)
         {
             return statusResult(context, "AGAIN", context->DoubleToObject(secondsLeft(hasDeadline, deadline)));
         }
-        if (w == 0)
-        {
-            closesock(s->trying);
-            s->trying = BAD_SOCKET;
-            return statusResult(context, "TIMEOUT");   // the deadline is for the whole connect
-        }
-        if (w > 0)
-        {
-            int soerr = 0;
-            socklen_type len = sizeof(soerr);
-            getsockopt(s->trying, SOL_SOCKET, SO_ERROR, (char *)&soerr, &len);
-            err = soerr;
-        }
-        if (err == 0)
-        {
-            s->fd = s->trying;
-            s->trying = BAD_SOCKET;
-            return statusResult(context, "OK");
-        }
-        s->connectErr = err;
-        closesock(s->trying);
-        s->trying = BAD_SOCKET;
     }
 }
 
-// nConnect(host, port, timeout): timeout < 0 means none (the system's).
-// The Sock is made at once, without a socket; see connectStep.
-RexxMethod3(RexxArrayObject, socket_connect, CSTRING, host, CSTRING, port, double, timeout)
+// The addresses of host (a name or an address) and port, added to the Sock's.
+// 0, or getaddrinfo's error.
+static int addAddresses(Sock *s, const char *host, const char *port)
 {
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
@@ -4029,9 +4293,8 @@ RexxMethod3(RexxArrayObject, socket_connect, CSTRING, host, CSTRING, port, doubl
     }
     if (rc != 0)
     {
-        return gaiErrorResult(context, rc);
+        return rc;
     }
-    Sock *s = new Sock(BAD_SOCKET);
     for (struct addrinfo *ai = list; ai != nullptr; ai = ai->ai_next)
     {
         struct sockaddr_storage ss;
@@ -4041,6 +4304,45 @@ RexxMethod3(RexxArrayObject, socket_connect, CSTRING, host, CSTRING, port, doubl
         s->addrLens.push_back((socklen_type)ai->ai_addrlen);
     }
     freeaddrinfo(list);
+    return 0;
+}
+
+// nConnect(host, port, timeout, list): timeout < 0 means none (the
+// system's). The Sock is made at once, without a socket; see connectStep.
+// list 1 (the tests only: oosockets.cls, Socket's init): host is several
+// hosts separated by blanks, whose addresses are tried in the order given.
+RexxMethod4(RexxArrayObject, socket_connect, CSTRING, host, CSTRING, port, double, timeout, int, list)
+{
+    Sock *s = new Sock(BAD_SOCKET);
+    int rc = 0;
+    if (list)
+    {
+        std::string all = host;
+        size_t at = 0;
+        while (rc == 0 && at < all.size())
+        {
+            size_t end = all.find(' ', at);
+            if (end == std::string::npos)
+            {
+                end = all.size();
+            }
+            if (end > at)
+            {
+                rc = addAddresses(s, all.substr(at, end - at).c_str(), port);
+            }
+            at = end + 1;
+        }
+    }
+    else
+    {
+        rc = addAddresses(s, host, port);
+        interleave(s->addrs, s->addrLens);
+    }
+    if (rc != 0)
+    {
+        delete s;
+        return gaiErrorResult(context, rc);
+    }
     setCself(context, s);
     return connectStep(context, s, timeout);
 }
@@ -4213,6 +4515,227 @@ RexxMethod2(RexxArrayObject, socket_nodelay, CSELF, cself, int, value)
     return statusResult(context, "OK", context->WholeNumber(flag ? 1 : 0));
 }
 
+// TCP's keep-alive probes start after this many seconds without traffic.
+// 0, or the error (ENOPROTOOPT where the system has no way to set it for
+// one socket).
+static int setKeepIdle(sock_t fd, int seconds)
+{
+#if defined(_WIN32)
+    if (seconds > 4294967)               // milliseconds in 32 bits, below
+    {
+        return WSAEINVAL;
+    }
+  #ifdef TCP_KEEPIDLE
+    // Windows 10 1709 and later
+    DWORD idle = (DWORD)seconds;
+    if (setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, (const char *)&idle, sizeof(idle)) == 0)
+    {
+        return 0;
+    }
+  #endif
+    // Before: idle time and interval together (the interval, Windows' usual
+    // second); this also turns keep-alive on.
+    struct tcp_keepalive ka;
+    ka.onoff = 1;
+    ka.keepalivetime = (u_long)seconds * 1000;
+    ka.keepaliveinterval = 1000;
+    DWORD bytes = 0;
+    if (WSAIoctl(fd, SIO_KEEPALIVE_VALS, &ka, sizeof(ka), nullptr, 0, &bytes, nullptr, nullptr) == 0)
+    {
+        return 0;
+    }
+    return lastError();
+#elif defined(__APPLE__) && defined(TCP_KEEPALIVE)
+    if (setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &seconds, sizeof(seconds)) == 0)
+    {
+        return 0;
+    }
+    return lastError();
+#elif defined(TCP_KEEPIDLE)
+    if (setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &seconds, sizeof(seconds)) == 0)
+    {
+        return 0;
+    }
+    return lastError();
+#elif defined(TCP_KEEPALIVE_THRESHOLD)
+    // Solaris and illumos before they had TCP_KEEPIDLE: milliseconds
+    if (seconds > 2147483)
+    {
+        return EINVAL;
+    }
+    unsigned int ms = (unsigned int)seconds * 1000;
+    if (setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE_THRESHOLD, &ms, sizeof(ms)) == 0)
+    {
+        return 0;
+    }
+    return lastError();
+#else
+    (void)fd;
+    (void)seconds;
+    return ENOPROTOOPT;                  // OpenBSD: for the whole system only
+#endif
+}
+
+// nKeepAlive(value, idle): SO_KEEPALIVE. value 1 or 0 sets it, -1 only
+// asks; idle > 0, with value 1: the seconds without traffic before the first
+// probe, set first (if they cannot be set, an error, and nothing changed).
+// Returns "OK", 1 or 0 (the option as it is now).
+RexxMethod3(RexxArrayObject, socket_keepalive, CSELF, cself, int, value, int, idle)
+{
+    Sock *s = (Sock *)cself;
+    if (s == nullptr || s->fd == BAD_SOCKET)
+    {
+        return closedResult(context);
+    }
+    if (value > 0 && idle > 0)
+    {
+        int err = setKeepIdle(s->fd, idle);
+        if (err != 0)
+        {
+            return errorResult(context, err);
+        }
+    }
+    if (value >= 0)
+    {
+        int flag = value ? 1 : 0;
+        if (setsockopt(s->fd, SOL_SOCKET, SO_KEEPALIVE, (const char *)&flag, sizeof(flag)) != 0)
+        {
+            return errorResult(context, lastError());
+        }
+    }
+    int flag = 0;
+    socklen_type len = sizeof(flag);
+    if (getsockopt(s->fd, SOL_SOCKET, SO_KEEPALIVE, (char *)&flag, &len) != 0)
+    {
+        return errorResult(context, lastError());
+    }
+    return statusResult(context, "OK", context->WholeNumber(flag ? 1 : 0));
+}
+
+// nLingerWait(timeout) (Socket~close with linger set, after nShutdown):
+// waits until the peer has closed its end too, which it does after it has
+// read everything; what it still sends is read and dropped. "OK" (the end
+// of the stream), "TIMEOUT", "AGAIN" and the seconds left, or an error
+// (a reset: the peer did not take everything).
+//
+// Not SO_LINGER: what close does with it depends on the system (measured,
+// probes/linger). Linux waits until everything is acknowledged, FreeBSD,
+// NetBSD and macOS too if the socket blocks (macOS counts SO_LINGER's time
+// in ticks), Solaris 11.4 does not wait, and Windows waits for the peer's
+// close and, when the time is over, resets the connection, so that the peer
+// loses what it has not read yet. This wait is the same everywhere, HALT
+// interrupts it, and nothing is lost when its time is over.
+//
+// TLS: a peer that closes without reading our close_notify, as many do,
+// answers it with a reset. Linux then still gives the end of the stream
+// that came before the reset; Windows gives WSAECONNABORTED and drops it
+// (measured, CI: test_tls_options). The reset cannot be told from that of a
+// peer that died, so on a TLS connection it is taken as the peer's close.
+RexxMethod2(RexxArrayObject, socket_linger_wait, CSELF, cself, double, timeout)
+{
+    Sock *s = (Sock *)cself;
+    if (s == nullptr || s->fd == BAD_SOCKET)
+    {
+        return closedResult(context);
+    }
+    bool hasDeadline = timeout >= 0;
+    Clock::time_point deadline = deadlineFrom(hasDeadline ? timeout : 0);
+    char junk[16384];
+    for (;;)
+    {
+        sock_t fd = s->fd;
+        if (fd == BAD_SOCKET)
+        {
+            return closedResult(context);
+        }
+        long n = (long)recv(fd, junk, sizeof(junk), 0);
+        if (n > 0)
+        {
+            continue;
+        }
+        if (n == 0)
+        {
+            return statusResult(context, "OK");
+        }
+        int e = lastError();
+        if (interrupted(e))
+        {
+            continue;
+        }
+        if (!wouldBlock(e))
+        {
+#ifdef _WIN32
+            bool reset = e == WSAECONNRESET || e == WSAECONNABORTED;
+#else
+            bool reset = e == ECONNRESET || e == ECONNABORTED;
+#endif
+            if (reset && isTls(s))
+            {
+                return statusResult(context, "OK");
+            }
+            return errorResult(context, e);
+        }
+        int err = 0;
+        int w = waitSlice(fd, POLLIN, hasDeadline, deadline, &err);
+        if (w == 0)
+        {
+            return statusResult(context, "TIMEOUT");
+        }
+        if (w == 2)
+        {
+            return statusResult(context, "AGAIN", context->DoubleToObject(secondsLeft(hasDeadline, deadline)));
+        }
+        if (w < 0)
+        {
+            return errorResult(context, err);
+        }
+    }
+}
+
+// nAbort (Socket~abort): the connection is reset; see closeSock.
+RexxMethod1(RexxObjectPtr, socket_abort, CSELF, cself)
+{
+    (void)context;
+    closeSock((Sock *)cself, CLOSE_ABORT);
+    return NULLOBJECT;
+}
+
+// nBufferSize(which, bytes): SO_RCVBUF ("R") or SO_SNDBUF ("S") of a
+// Socket, a ServerSocket or a UDPSocket. bytes > 0 sets it, -1 only asks.
+// Returns "OK" and the size the system says the buffer has now (not always
+// what was asked for: Linux doubles it, and every system has its limits).
+RexxMethod3(RexxArrayObject, sock_buffer_size, CSELF, cself, CSTRING, which, int, bytes)
+{
+    Sock *s = (Sock *)cself;
+    if (s == nullptr || s->fd == BAD_SOCKET)
+    {
+        return closedResult(context);
+    }
+    int option = (which[0] == 'S' || which[0] == 's') ? SO_SNDBUF : SO_RCVBUF;
+    if (bytes > 0)
+    {
+        if (setsockopt(s->fd, SOL_SOCKET, option, (const char *)&bytes, sizeof(bytes)) != 0)
+        {
+            return errorResult(context, lastError());
+        }
+        // a MulticastSocket's other socket (see "MulticastSocket"), as far as it goes
+        sock_t helper = s->helper;
+        if (helper != BAD_SOCKET)
+        {
+            setsockopt(helper, SOL_SOCKET, option, (const char *)&bytes, sizeof(bytes));
+        }
+        // a ServerSocket's: see server_accept
+        (option == SO_SNDBUF ? s->sndSize : s->rcvSize) = bytes;
+    }
+    int size = 0;
+    socklen_type len = sizeof(size);
+    if (getsockopt(s->fd, SOL_SOCKET, option, (char *)&size, &len) != 0)
+    {
+        return errorResult(context, lastError());
+    }
+    return statusResult(context, "OK", context->WholeNumber(size));
+}
+
 // nShutdown: no more output (the peer reads end of stream).
 RexxMethod1(RexxArrayObject, socket_shutdown, CSELF, cself)
 {
@@ -4301,8 +4824,8 @@ RexxMethod2(RexxArrayObject, sock_address, CSELF, cself, CSTRING, which)
     struct sockaddr_storage ss;
     socklen_type len = sizeof(ss);
     int rc = (which[0] == 'R' || which[0] == 'r')
-             ? getpeername(s->fd, (struct sockaddr *)&ss, &len)
-             : getsockname(s->fd, (struct sockaddr *)&ss, &len);
+             ? getpeername(peerSocket(s), (struct sockaddr *)&ss, &len)
+             : getsockname(peerSocket(s), (struct sockaddr *)&ss, &len);
     if (rc != 0)
     {
         return errorResult(context, lastError());
@@ -4505,6 +5028,18 @@ RexxMethod2(RexxArrayObject, server_accept, CSELF, cself, double, timeout)
         {
             prepareSocket(fd);
             setBlocking(fd, false);
+            // The sizes set on the ServerSocket: most systems give them to
+            // the socket accepted, macOS gives it its own (measured, CI).
+            int size = s->rcvSize;
+            if (size > 0)
+            {
+                setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (const char *)&size, sizeof(size));
+            }
+            size = s->sndSize;
+            if (size > 0)
+            {
+                setsockopt(fd, SOL_SOCKET, SO_SNDBUF, (const char *)&size, sizeof(size));
+            }
             Sock *c = new Sock(fd);
             SSL_CTX *ctx;
             {
@@ -4591,7 +5126,7 @@ static void connReset(sock_t fd, bool on)
 // IPv4 group (macOS: EHOSTUNREACH, measured, probes/multicast; FreeBSD 14:
 // EINVAL, measured, platforms.yml). A MulticastSocket sends those through
 // an IPv4 helper socket (viaHelper).
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__DragonFly__)
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__DragonFly__) || defined(MCAST_SPLIT)
   #define MCAST_V4_HELPER 1
 #endif
 
@@ -4647,9 +5182,10 @@ static int bindDatagram(sock_t fd, const struct sockaddr *sa, socklen_type len, 
 }
 
 // A bound UDP socket: on port, address "" meaning every address (IPv6 and
-// IPv4 on one socket, IPv4 alone where there is no IPv6). 0 and the socket
-// in fd; or an error code (a getaddrinfo one if gai is set).
-static int openDatagram(const char *port, const char *address, bool shared, sock_t &out, bool &gai)
+// IPv4 on one socket, IPv4 alone where there is no IPv6; v6only: the socket
+// of IPv6 takes no IPv4, see MCAST_SPLIT). 0 and the socket in fd; or an
+// error code (a getaddrinfo one if gai is set).
+static int openDatagram(const char *port, const char *address, bool shared, bool v6only, sock_t &out, bool &gai)
 {
     gai = false;
     out = BAD_SOCKET;
@@ -4660,8 +5196,8 @@ static int openDatagram(const char *port, const char *address, bool shared, sock
         if (fd != BAD_SOCKET)
         {
             prepareSocket(fd);
-            int zero = 0;
-            setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&zero, sizeof(zero));
+            int only6 = v6only ? 1 : 0;
+            setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&only6, sizeof(only6));
             struct sockaddr_in6 sa;
             memset(&sa, 0, sizeof(sa));
             sa.sin6_family = AF_INET6;
@@ -4758,16 +5294,193 @@ static void onlyJoinedGroups(sock_t fd)
 #endif
 }
 
+#ifdef MCAST_V4_HELPER
+static int viaHelper(Sock *s, struct sockaddr_storage &to, socklen_type &toLen, sock_t &out);
+static int ensureHelper(Sock *s);
+#endif
+static int socketFamily(sock_t fd);
+
+#ifdef MCAST_FILTER
+// Asks the system for the destination of every datagram the socket gets.
+static void wantDestination(sock_t fd)
+{
+    int one = 1;
+    if (socketFamily(fd) == AF_INET6)
+    {
+        setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, (const char *)&one, sizeof(one));
+    }
+    else
+    {
+  #ifdef IP_RECVDSTADDR
+        setsockopt(fd, IPPROTO_IP, IP_RECVDSTADDR, (const char *)&one, sizeof(one));
+  #else
+        setsockopt(fd, IPPROTO_IP, IP_PKTINFO, (const char *)&one, sizeof(one));
+  #endif
+    }
+}
+
+// A group as it is kept in Sock::groups: 4 bytes for IPv4 (also when it
+// comes as ::ffff:a.b.c.d), 16 for IPv6.
+static std::string groupKey(const struct in6_addr &a)
+{
+    const char *b = (const char *)&a;
+    return IN6_IS_ADDR_V4MAPPED(&a) ? std::string(b + 12, 4) : std::string(b, 16);
+}
+
+// recvfrom, and dropped: the datagram was sent to a group that was not
+// joined on this MulticastSocket (another socket on the port joined it).
+static long receiveFiltered(Sock *s, sock_t fd, char *buf, size_t size, struct sockaddr_storage &from,
+                            socklen_type &fromLen, bool &dropped, int flags = 0)
+{
+    dropped = false;
+    struct iovec iov;
+    iov.iov_base = buf;
+    iov.iov_len = size;
+    char control[512];
+    struct msghdr m;
+    memset(&m, 0, sizeof(m));
+    m.msg_name = &from;
+    m.msg_namelen = sizeof(from);
+    m.msg_iov = &iov;
+    m.msg_iovlen = 1;
+    m.msg_control = control;
+    m.msg_controllen = sizeof(control);
+    long n = (long)recvmsg(fd, &m, flags);
+    if (n < 0)
+    {
+        return n;
+    }
+    fromLen = m.msg_namelen;
+    std::string group;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c != nullptr; c = CMSG_NXTHDR(&m, c))
+    {
+        if (c->cmsg_level == IPPROTO_IP)
+        {
+            struct in_addr a;
+            bool have = false;
+  #ifdef IP_RECVDSTADDR
+            if (c->cmsg_type == IP_RECVDSTADDR)
+            {
+                memcpy(&a, CMSG_DATA(c), sizeof(a));
+                have = true;
+            }
+  #else
+            if (c->cmsg_type == IP_PKTINFO)
+            {
+                struct in_pktinfo info;
+                memcpy(&info, CMSG_DATA(c), sizeof(info));
+                a = info.ipi_addr;
+                have = true;
+            }
+  #endif
+            if (have && IN_MULTICAST(ntohl(a.s_addr)))
+            {
+                group.assign((const char *)&a, 4);
+            }
+        }
+        else if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_PKTINFO)
+        {
+            struct in6_pktinfo info;
+            memcpy(&info, CMSG_DATA(c), sizeof(info));
+            std::string key = groupKey(info.ipi6_addr);
+            bool multicast = key.size() == 4 ? (unsigned char)key[0] >= 224 && (unsigned char)key[0] <= 239
+                                             : IN6_IS_ADDR_MULTICAST(&info.ipi6_addr) != 0;
+            if (multicast)
+            {
+                group = key;
+            }
+        }
+    }
+    if (!group.empty())
+    {
+        std::lock_guard<std::mutex> guard(s->mu);
+        dropped = std::find(s->groups.begin(), s->groups.end(), group) == s->groups.end();
+    }
+    return n;
+}
+#endif
+
+// A group was joined (or left) on the socket: see MCAST_FILTER.
+static void noteGroup(Sock *s, const struct sockaddr_storage &g, bool join)
+{
+#ifdef MCAST_FILTER
+    std::string key;
+    if (g.ss_family == AF_INET)
+    {
+        key.assign((const char *)&((const struct sockaddr_in *)&g)->sin_addr, 4);
+    }
+    else
+    {
+        key = groupKey(((const struct sockaddr_in6 *)&g)->sin6_addr);
+    }
+    std::lock_guard<std::mutex> guard(s->mu);
+    if (join)
+    {
+        s->groups.push_back(key);
+    }
+    else
+    {
+        auto it = std::find(s->groups.begin(), s->groups.end(), key);
+        if (it != s->groups.end())
+        {
+            s->groups.erase(it);
+        }
+    }
+#else
+    (void)s;
+    (void)g;
+    (void)join;
+#endif
+}
+
 // nOpen(port, address, shared): address "" means every address; shared
 // (MulticastSocket) lets other sockets take the same port.
 RexxMethod3(RexxArrayObject, udp_open, CSTRING, port, CSTRING, address, logical_t, shared)
 {
     sock_t fd;
     bool gai;
-    int err = openDatagram(port, address, shared != 0, fd, gai);
-    if (err != 0)
+    Sock *s = nullptr;
+#ifdef MCAST_SPLIT
+    bool split = shared != 0 && address[0] == '\0';
+#else
+    bool split = false;
+#endif
+    for (int attempt = 0; ; attempt++)
     {
-        return gai ? gaiErrorResult(context, err) : errorResult(context, err);
+        int err = openDatagram(port, address, shared != 0, split, fd, gai);
+        if (err != 0)
+        {
+            return gai ? gaiErrorResult(context, err) : errorResult(context, err);
+        }
+        s = new Sock(fd);
+        s->shared = shared != 0;
+#ifdef MCAST_SPLIT
+        if (split && socketFamily(fd) == AF_INET6)
+        {
+            // The IPv4 half, on the same port. A port the system chose for
+            // IPv6 may be somebody's over IPv4: then another one.
+            int e = ensureHelper(s);
+            if (e != 0)
+            {
+                closesock(fd);
+                delete s;
+                if (e == EADDRINUSE && atoi(port) == 0 && attempt < 16)
+                {
+                    continue;
+                }
+                return errorResult(context, e);
+            }
+            s->split = true;
+        }
+#endif
+#ifdef MCAST_FILTER
+        if (shared)
+        {
+            s->filter = true;
+            wantDestination(fd);
+        }
+#endif
+        break;
     }
     datagramBuffers(fd);
     connReset(fd, false);
@@ -4776,8 +5489,6 @@ RexxMethod3(RexxArrayObject, udp_open, CSTRING, port, CSTRING, address, logical_
     {
         onlyJoinedGroups(fd);
     }
-    Sock *s = new Sock(fd);
-    s->shared = shared != 0;
     setCself(context, s);
     return statusResult(context, "OK");
 }
@@ -4829,7 +5540,13 @@ static RexxArrayObject datagramTarget(RexxMethodContext *context, Sock *s, const
     }
     memset(&to, 0, sizeof(to));
     bool found = true;
-    if (v4 != nullptr && takes4 && me.ss_family == AF_INET)
+#ifdef MCAST_SPLIT
+    // In two: IPv4 goes out through the IPv4 half, as IPv4.
+    bool asIPv4 = me.ss_family == AF_INET || (s->split && v4 != nullptr);
+#else
+    bool asIPv4 = me.ss_family == AF_INET;
+#endif
+    if (v4 != nullptr && asIPv4)
     {
         memcpy(&to, v4->ai_addr, v4->ai_addrlen);
         toLen = (socklen_type)v4->ai_addrlen;
@@ -4883,6 +5600,28 @@ RexxMethod3(RexxArrayObject, udp_connect, CSELF, cself, CSTRING, host, CSTRING, 
     {
         return bad;
     }
+#ifdef MCAST_SPLIT
+    if (s->split)
+    {
+        // The half the peer is on is connected and, from now on, the only
+        // one read and sent on; an earlier connect of the other is undone.
+        bool v4 = to.ss_family == AF_INET;
+        struct sockaddr none;
+        memset(&none, 0, sizeof(none));
+        none.sa_family = AF_UNSPEC;
+  #ifdef __NetBSD__
+        none.sa_len = sizeof(none);
+  #endif
+        connect(v4 ? s->fd : s->helper, &none, sizeof(none));
+        if (connect(v4 ? s->helper : s->fd, (struct sockaddr *)&to, toLen) != 0)
+        {
+            return errorResult(context, lastError());
+        }
+        s->only = v4 ? 4 : 6;
+        s->connected = true;
+        return statusResult(context, "OK");
+    }
+#endif
     if (connect(s->fd, (struct sockaddr *)&to, toLen) != 0)
     {
         return errorResult(context, lastError());
@@ -4891,11 +5630,6 @@ RexxMethod3(RexxArrayObject, udp_connect, CSELF, cself, CSTRING, host, CSTRING, 
     connReset(s->fd, true);
     return statusResult(context, "OK");
 }
-
-#ifdef MCAST_V4_HELPER
-static int viaHelper(Sock *s, struct sockaddr_storage &to, socklen_type &toLen, sock_t &out);
-static int ensureHelper(Sock *s);
-#endif
 
 // The most a datagram can carry to an address: 65,507 bytes over IPv4 (an
 // IPv4 address mapped into IPv6 too), 65,535 less the IP and UDP headers,
@@ -4947,12 +5681,19 @@ RexxMethod4(RexxArrayObject, udp_send, CSELF, cself, RexxStringObject, data, CST
             return errorResult(context, e);
         }
 #endif
+#ifdef MCAST_SPLIT
+        if (s->split && to.ss_family == AF_INET)
+        {
+            out = s->helper;
+        }
+#endif
     }
     else
     {
+        out = peerSocket(s);
         socklen_type len = sizeof(to);
         memset(&to, 0, sizeof(to));
-        if (getpeername(s->fd, (struct sockaddr *)&to, &len) != 0)
+        if (getpeername(out, (struct sockaddr *)&to, &len) != 0)
         {
             to.ss_family = AF_UNSPEC;        // not connected: the system says so
         }
@@ -4969,7 +5710,7 @@ RexxMethod4(RexxArrayObject, udp_send, CSELF, cself, RexxStringObject, data, CST
     {
         long n = host[0] != '\0'
                  ? (long)sendto(out, p, (int)size, SEND_FLAGS, (struct sockaddr *)&to, toLen)
-                 : (long)send(s->fd, p, (int)size, SEND_FLAGS);
+                 : (long)send(out, p, (int)size, SEND_FLAGS);
         if (n >= 0)
         {
             return statusResult(context, "OK");
@@ -4993,6 +5734,22 @@ RexxMethod4(RexxArrayObject, udp_send, CSELF, cself, RexxStringObject, data, CST
     }
 }
 
+// One datagram from fd, as recvfrom; dropped: see receiveFiltered.
+static long receiveOne(Sock *s, sock_t fd, std::vector<char> &buf, struct sockaddr_storage &from,
+                       socklen_type &fromLen, bool &dropped)
+{
+    dropped = false;
+#ifdef MCAST_FILTER
+    if (s->filter)
+    {
+        return receiveFiltered(s, fd, buf.data(), buf.size(), from, fromLen, dropped);
+    }
+#else
+    (void)s;
+#endif
+    return (long)recvfrom(fd, buf.data(), (int)buf.size(), 0, (struct sockaddr *)&from, &fromLen);
+}
+
 // nReceive(timeout): "OK", data, address, port; or "TIMEOUT"; or "AGAIN"
 // and the seconds left; or an error.
 // timeout < 0: as long as it takes.
@@ -5003,29 +5760,53 @@ RexxMethod2(RexxArrayObject, udp_receive, CSELF, cself, double, timeout)
     {
         return closedResult(context);
     }
-    sock_t fd = s->fd;
     bool hasDeadline = timeout >= 0;
     Clock::time_point deadline = deadlineFrom(hasDeadline ? timeout : 0);
     std::vector<char> buf(65536);
+    int drops = 0;
     for (;;)
     {
+        // The sockets to read: fd and, if there is one, the helper; once
+        // connected in two (MCAST_SPLIT), only the half the peer is on.
+        sock_t fd = peerSocket(s);
+        sock_t helper = s->helper;
+#ifdef MCAST_SPLIT
+        if (s->only != 0)
+        {
+            helper = BAD_SOCKET;
+        }
+#endif
         struct sockaddr_storage from;
         socklen_type fromLen = sizeof(from);
         memset(&from, 0, sizeof(from));
-        long n = (long)recvfrom(fd, buf.data(), (int)buf.size(), 0, (struct sockaddr *)&from, &fromLen);
-        sock_t helper = s->helper;
+        bool dropped = false;
+        long n = receiveOne(s, fd, buf, from, fromLen, dropped);
         if (n < 0 && helper != BAD_SOCKET && wouldBlock(lastError()))
         {
-            // macOS's helper (see "MulticastSocket"): what is sent to the
+            // The helper (see "MulticastSocket"): what is sent to the
             // port over IPv4 may reach it rather than this socket.
             fromLen = sizeof(from);
-            n = (long)recvfrom(helper, buf.data(), (int)buf.size(), 0, (struct sockaddr *)&from, &fromLen);
+            n = receiveOne(s, helper, buf, from, fromLen, dropped);
         }
         // close in another activity wakes the wait (Linux: as an empty
         // datagram); that is not something received.
         if (s->closing)
         {
             return closedResult(context);
+        }
+        if (n >= 0 && dropped)
+        {
+            // Not for this socket (MCAST_FILTER): as if it had not come. The
+            // deadline still counts, and HALT is looked at now and then.
+            if (hasDeadline && msLeft(hasDeadline, deadline) <= 0)
+            {
+                return statusResult(context, "TIMEOUT");
+            }
+            if (++drops >= 64)
+            {
+                return statusResult(context, "AGAIN", context->DoubleToObject(secondsLeft(hasDeadline, deadline)));
+            }
+            continue;
         }
         if (n >= 0)
         {
@@ -5047,7 +5828,7 @@ RexxMethod2(RexxArrayObject, udp_receive, CSELF, cself, double, timeout)
         if (wouldBlock(e))
         {
             int err = 0;
-            int w = waitSlice(fd, POLLIN, hasDeadline, deadline, &err, s->helper);
+            int w = waitSlice(fd, POLLIN, hasDeadline, deadline, &err, helper);
             if (s->closing)
             {
                 return closedResult(context);
@@ -5372,6 +6153,9 @@ static int ensureHelper(Sock *s)
         setsockopt(h, IPPROTO_IP, IP_MULTICAST_TTL, (const char *)&s->mcTtl, sizeof(s->mcTtl));
         setsockopt(h, IPPROTO_IP, IP_MULTICAST_LOOP, (const char *)&s->mcLoop, sizeof(s->mcLoop));
         setIf4(h, s->mcIf);
+#ifdef MCAST_FILTER
+        wantDestination(h);
+#endif
         s->helper = h;
     }
     return 0;
@@ -5407,6 +6191,12 @@ RexxMethod4(RexxArrayObject, mcast_group, CSELF, cself, CSTRING, group, CSTRING,
         getsockopt(s->fd, IPPROTO_IPV6, IPV6_V6ONLY, (char *)&v6only, &len);
         takes4 = v6only == 0;
     }
+#ifdef MCAST_SPLIT
+    if (s->split)
+    {
+        takes4 = true;                       // through its IPv4 half
+    }
+#endif
     // The group's address of the family the socket takes (IPv4 first, for
     // a name with both).
     struct addrinfo *pick = nullptr;
@@ -5453,6 +6243,27 @@ RexxMethod4(RexxArrayObject, mcast_group, CSELF, cself, CSTRING, group, CSTRING,
         return errorArray(context, std::string("no such network interface: ") + iface, "ENXIO", 0, "", "SOCKET");
     }
     setSaLen(g);
+    auto joined = [&]() { noteGroup(s, g, join != 0); return statusResult(context, "OK"); };
+
+#ifdef MCAST_SPLIT
+    // In two: an IPv4 group is the IPv4 half's.
+    if (s->split && g.ss_family == AF_INET)
+    {
+        struct ip_mreq hm;
+        memset(&hm, 0, sizeof(hm));
+        hm.imr_multiaddr = ((struct sockaddr_in *)&g)->sin_addr;
+        if (!interfaceIPv4(index, hm.imr_interface))
+        {
+            return errorArray(context, std::string("the network interface has no IPv4 address: ") + iface,
+                              "EADDRNOTAVAIL", 0, "", "SOCKET");
+        }
+        if (setsockopt(s->helper, IPPROTO_IP, join ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP, (const char *)&hm, sizeof(hm)) != 0)
+        {
+            return errorResult(context, lastError());
+        }
+        return joined();
+    }
+#endif
 
     int first = 0;
     // 1. RFC 3678's MCAST_JOIN_GROUP, at the group's own level (NetBSD has
@@ -5466,7 +6277,7 @@ RexxMethod4(RexxArrayObject, mcast_group, CSELF, cself, CSTRING, group, CSTRING,
         int level = g.ss_family == AF_INET ? IPPROTO_IP : IPPROTO_IPV6;
         if (setsockopt(s->fd, level, join ? MCAST_JOIN_GROUP : MCAST_LEAVE_GROUP, (const char *)&r, sizeof(r)) == 0)
         {
-            return statusResult(context, "OK");
+            return joined();
         }
         first = lastError();
     }
@@ -5480,7 +6291,7 @@ RexxMethod4(RexxArrayObject, mcast_group, CSELF, cself, CSTRING, group, CSTRING,
         m.ipv6mr_interface = index;
         if (setsockopt(s->fd, IPPROTO_IPV6, join ? IPV6_JOIN_GROUP : IPV6_LEAVE_GROUP, (const char *)&m, sizeof(m)) == 0)
         {
-            return statusResult(context, "OK");
+            return joined();
         }
         return errorResult(context, lastError());
     }
@@ -5497,7 +6308,7 @@ RexxMethod4(RexxArrayObject, mcast_group, CSELF, cself, CSTRING, group, CSTRING,
         m.ipv6mr_interface = index;
         if (setsockopt(s->fd, IPPROTO_IPV6, join ? IPV6_JOIN_GROUP : IPV6_LEAVE_GROUP, (const char *)&m, sizeof(m)) == 0)
         {
-            return statusResult(context, "OK");
+            return joined();
         }
     }
 #ifdef MCAST_V4_HELPER
@@ -5512,7 +6323,7 @@ RexxMethod4(RexxArrayObject, mcast_group, CSELF, cself, CSTRING, group, CSTRING,
         if (interfaceIPv4(index, hm.imr_interface) &&
             setsockopt(s->helper, IPPROTO_IP, join ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP, (const char *)&hm, sizeof(hm)) == 0)
         {
-            return statusResult(context, "OK");
+            return joined();
         }
     }
 #endif
@@ -5531,7 +6342,7 @@ RexxMethod4(RexxArrayObject, mcast_group, CSELF, cself, CSTRING, group, CSTRING,
     {
         if (setsockopt(s->fd, IPPROTO_IP, join ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP, (const char *)&m, sizeof(m)) == 0)
         {
-            return statusResult(context, "OK");
+            return joined();
         }
         if (first == 0)
         {
@@ -7099,7 +7910,7 @@ RexxMethod5(RexxArrayObject, dtls_listen, CSTRING, port, CSTRING, address, CSTRI
     SSL_CTX_set_cookie_verify_cb(ctx, cookieCheck);
     sock_t fd;
     bool gai;
-    int err = openDatagram(port, address, false, fd, gai);
+    int err = openDatagram(port, address, false, false, fd, gai);
     if (err != 0)
     {
         SSL_CTX_free(ctx);
@@ -7465,6 +8276,292 @@ RexxMethod1(RexxObjectPtr, dtls_free, CSELF, cself)
 }
 
 /*----------------------------------------------------------------------------*/
+/* Waiting on several sockets (Socket~select, readable)                       */
+/*                                                                            */
+/* nPoll(objects, kinds, mode, timeout): which of the objects are ready, at   */
+/* the system. kinds has a letter for each object, "S" when its CSELF is a    */
+/* Sock and "D" when it is a DtlsHandle; mode is "R" (something to read, a    */
+/* connection to accept, a datagram) or "W" (it takes more data). Returns     */
+/* "OK", the indexes of the ready ones and the seconds left; "TIMEOUT";       */
+/* "AGAIN" and the seconds left (no wait is longer than SLICE_MS: see         */
+/* waitSlice); or an error. A Socket's own buffer and what TLS holds are      */
+/* oosockets.cls's to look at: a Socket reported here has something at the    */
+/* system, which need not be a byte for the program yet (a part of a TLS      */
+/* record, say).                                                              */
+/*                                                                            */
+/* A DTLS object is ready by what its endpoint has sorted out (a datagram for */
+/* the connection, its end, a client past the cookie), so this reads the      */
+/* endpoints' sockets as any waiter of theirs does (see dtlsWait).            */
+/*----------------------------------------------------------------------------*/
+
+#ifdef MCAST_FILTER
+// A MulticastSocket's socket has a datagram: is it one receive would give
+// back? Those it would drop (see receiveFiltered) are taken away here.
+static bool keepsNext(Sock *s, sock_t fd)
+{
+    for (int i = 0; i < 64; i++)
+    {
+        struct sockaddr_storage from;
+        socklen_type fromLen = sizeof(from);
+        char byte;
+        bool dropped = false;
+        long n = receiveFiltered(s, fd, &byte, 1, from, fromLen, dropped, MSG_PEEK);
+        if (n < 0)
+        {
+            return !wouldBlock(lastError());     // an error: receive reports it
+        }
+        if (!dropped)
+        {
+            return true;
+        }
+        recv(fd, &byte, 1, 0);                   // the whole datagram goes
+    }
+    return false;
+}
+#endif
+
+RexxMethod4(RexxArrayObject, sockets_poll, RexxArrayObject, objects, CSTRING, kinds, CSTRING, mode, double, timeout)
+{
+    size_t count = context->ArrayItems(objects);
+    if (strlen(kinds) != count)
+    {
+        return errorArray(context, "invalid argument", "EINVAL", 0, "", "SOCKET");
+    }
+    bool hasDeadline = timeout >= 0;
+    Clock::time_point deadline = deadlineFrom(hasDeadline ? timeout : 0);
+    bool writing = mode[0] == 'W';
+    short events = writing ? POLLOUT : POLLIN;
+
+    struct Item
+    {
+        Sock *s = nullptr;
+        DtlsHandle *h = nullptr;
+        bool ready = false;
+        int p1 = -1, p2 = -1;                    // its sockets in the poll
+    };
+    std::vector<Item> items(count);
+    std::vector<DtlsEndpoint *> eps;             // the DTLS endpoints, each once
+    for (size_t i = 0; i < count; i++)
+    {
+        RexxObjectPtr o = context->ArrayAt(objects, i + 1);
+        void *cself = o != NULLOBJECT ? context->ObjectToCSelf(o) : nullptr;
+        Item &it = items[i];
+        if (kinds[i] == 'D')
+        {
+            it.h = (DtlsHandle *)cself;
+            if (it.h == nullptr)
+            {
+                it.ready = true;                 // closed and freed
+            }
+            else if (std::find(eps.begin(), eps.end(), it.h->ep.get()) == eps.end())
+            {
+                eps.push_back(it.h->ep.get());
+            }
+        }
+        else
+        {
+            it.s = (Sock *)cself;
+            if (it.s == nullptr || it.s->fd == BAD_SOCKET || it.s->closing)
+            {
+                it.ready = true;
+            }
+        }
+    }
+    // With the endpoint's lock held.
+    auto dtlsReady = [&](const Item &it) -> bool
+    {
+        DtlsEndpoint *ep = it.h->ep.get();
+        if (ep->closing || ep->fd == BAD_SOCKET)
+        {
+            return true;
+        }
+        if (it.h->conn != nullptr)
+        {
+            return writing || !it.h->conn->app.empty() || it.h->conn->state > DtlsConn::OPEN;
+        }
+        return !writing && !ep->ready.empty();
+    };
+    auto result = [&]() -> RexxArrayObject
+    {
+        RexxArrayObject ready = context->NewArray(0);
+        for (size_t i = 0; i < count; i++)
+        {
+            if (items[i].ready)
+            {
+                context->ArrayAppend(ready, context->WholeNumber((wholenumber_t)(i + 1)));
+            }
+        }
+        if (context->ArrayItems(ready) > 0)
+        {
+            RexxArrayObject r = context->NewArray(3);
+            context->ArrayAppendString(r, "OK", 2);
+            context->ArrayAppend(r, ready);
+            context->ArrayAppend(r, context->DoubleToObject(secondsLeft(hasDeadline, deadline)));
+            return r;
+        }
+        return NULLOBJECT;
+    };
+
+    // What is ready without waiting; DTLS's timers on the way.
+    int timer = -1;
+    for (DtlsEndpoint *ep : eps)
+    {
+        std::lock_guard<std::mutex> guard(ep->mu);
+        if (!ep->closing && ep->fd != BAD_SOCKET)
+        {
+            int t = dtlsTimers(ep);
+            if (t >= 0 && (timer < 0 || t < timer))
+            {
+                timer = t;
+            }
+        }
+        for (Item &it : items)
+        {
+            if (it.h != nullptr && it.h->ep.get() == ep)
+            {
+                it.ready = dtlsReady(it);
+            }
+        }
+    }
+    RexxArrayObject r = result();
+    if (r != NULLOBJECT)
+    {
+        return r;
+    }
+
+    // One wait, for a slice at most, on every socket.
+    std::vector<struct pollfd> p;
+    auto add = [&](sock_t fd, short ev) -> int
+    {
+        struct pollfd one;
+        one.fd = fd;
+        one.events = ev;
+        one.revents = 0;
+        p.push_back(one);
+        return (int)p.size() - 1;
+    };
+    for (Item &it : items)
+    {
+        if (it.s != nullptr)
+        {
+            it.p1 = add(peerSocket(it.s), events);
+            sock_t helper = it.s->helper;
+            if (helper != BAD_SOCKET && it.s->only == 0 && !writing)
+            {
+                it.p2 = add(helper, events);
+            }
+        }
+    }
+    std::vector<int> epPoll(eps.size(), -1);
+    bool busy = false;                           // another waiter reads an endpoint
+    for (size_t k = 0; k < eps.size(); k++)
+    {
+        DtlsEndpoint *ep = eps[k];
+        std::lock_guard<std::mutex> guard(ep->mu);
+        if (!ep->reading && !ep->closing && ep->fd != BAD_SOCKET)
+        {
+            ep->reading = true;
+            epPoll[k] = add(ep->fd, POLLIN);
+        }
+        else
+        {
+            busy = true;
+        }
+    }
+    int ms = msLeft(hasDeadline, deadline);
+    if (ms < 0 || ms > SLICE_MS)
+    {
+        ms = SLICE_MS;
+    }
+    if (timer >= 0 && timer < ms)
+    {
+        ms = timer < 1 ? 1 : timer;
+    }
+    if (busy && ms > 10)
+    {
+        ms = 10;
+    }
+    int rc = 0, e = 0;
+    if (p.empty())
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    }
+    else
+    {
+        rc = pollsock(p.data(), (unsigned)p.size(), ms);
+        e = rc < 0 ? lastError() : 0;
+    }
+    for (size_t k = 0; k < eps.size(); k++)
+    {
+        if (epPoll[k] < 0)
+        {
+            continue;
+        }
+        DtlsEndpoint *ep = eps[k];
+        std::lock_guard<std::mutex> guard(ep->mu);
+        ep->reading = false;
+        if (ep->closeAfterRead)
+        {
+            ep->closeAfterRead = false;
+            closesock(ep->fd);
+            ep->fd = BAD_SOCKET;
+        }
+        if (rc > 0 && p[epPoll[k]].revents != 0 && !ep->closing && ep->fd != BAD_SOCKET)
+        {
+            pump(ep);
+        }
+        ep->cv.notify_all();
+    }
+    if (rc < 0 && !interrupted(e))
+    {
+        return errorResult(context, e);
+    }
+    short any = (short)(events | POLLERR | POLLHUP | POLLNVAL);
+    for (Item &it : items)
+    {
+        if (it.s != nullptr)
+        {
+            if (it.s->closing)
+            {
+                it.ready = true;
+            }
+            else if (rc > 0)
+            {
+                for (int index : {it.p1, it.p2})
+                {
+                    if (index < 0 || (p[index].revents & any) == 0)
+                    {
+                        continue;
+                    }
+#ifdef MCAST_FILTER
+                    if (it.s->filter && !writing && (p[index].revents & POLLIN) != 0 && !keepsNext(it.s, p[index].fd))
+                    {
+                        continue;
+                    }
+#endif
+                    it.ready = true;
+                }
+            }
+        }
+        else if (it.h != nullptr)
+        {
+            std::lock_guard<std::mutex> guard(it.h->ep->mu);
+            it.ready = dtlsReady(it);
+        }
+    }
+    r = result();
+    if (r != NULLOBJECT)
+    {
+        return r;
+    }
+    if (hasDeadline && msLeft(hasDeadline, deadline) <= 0)
+    {
+        return statusResult(context, "TIMEOUT");
+    }
+    return statusResult(context, "AGAIN", context->DoubleToObject(secondsLeft(hasDeadline, deadline)));
+}
+
+/*----------------------------------------------------------------------------*/
 /* The package                                                                */
 /*----------------------------------------------------------------------------*/
 
@@ -7486,7 +8583,12 @@ static RexxMethodEntry oosockets_methods[] =
     REXX_METHOD(socket_send,     socket_send),
     REXX_METHOD(socket_shutdown, socket_shutdown),
     REXX_METHOD(socket_nodelay,  socket_nodelay),
+    REXX_METHOD(socket_keepalive, socket_keepalive),
+    REXX_METHOD(socket_linger_wait, socket_linger_wait),
+    REXX_METHOD(socket_abort,    socket_abort),
+    REXX_METHOD(sock_buffer_size, sock_buffer_size),
     REXX_METHOD(socket_resolve,  socket_resolve),
+    REXX_METHOD(sockets_poll,    sockets_poll),
     REXX_METHOD(sock_close,      sock_close),
     REXX_METHOD(sock_free,       sock_free),
     REXX_METHOD(sock_address,    sock_address),
