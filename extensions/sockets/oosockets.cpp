@@ -294,6 +294,7 @@ static ErrInfo errInfo(int code)
         case WSAEINVAL:        return {"EINVAL",        "invalid argument"};
         case WSAEMSGSIZE:      return {"EMSGSIZE",      "message too long"};
         case WSAENOPROTOOPT:   return {"ENOPROTOOPT",   "option not supported"};
+        case WSAEOPNOTSUPP:    return {"EOPNOTSUPP",    "operation not supported"};
     }
 #else
     switch (code)
@@ -315,6 +316,8 @@ static ErrInfo errInfo(int code)
         case EINVAL:        return {"EINVAL",        "invalid argument"};
         case EMSGSIZE:      return {"EMSGSIZE",      "message too long"};
         case ENOPROTOOPT:   return {"ENOPROTOOPT",   "option not supported"};
+        case EOPNOTSUPP:    return {"EOPNOTSUPP",    "operation not supported"};
+        case EPERM:         return {"EPERM",         "operation not permitted"};
     }
 #endif
     return {"", nullptr};
@@ -4090,6 +4093,43 @@ static int refusedError()
 #endif
 }
 
+// How far a failed attempt got: a host answered (3), no answer in time
+// (2), no way to the host or its network (1), the rest (0).
+static int connectRank(int e)
+{
+#ifdef _WIN32
+    switch (e)
+    {
+        case WSAECONNREFUSED: case WSAECONNRESET: return 3;
+        case WSAETIMEDOUT: return 2;
+        case WSAEHOSTUNREACH: case WSAENETUNREACH: return 1;
+        default: return 0;
+    }
+#else
+    switch (e)
+    {
+        case ECONNREFUSED: case ECONNRESET: return 3;
+        case ETIMEDOUT: return 2;
+        case EHOSTUNREACH: case ENETUNREACH: return 1;
+        default: return 0;
+    }
+#endif
+}
+
+// An address failed. When every address fails, the error reported is that
+// of the attempt that got furthest, and of the first of those: not the
+// last to fail, which depends on the order of the addresses, and that on
+// the system's resolver (a host with both families, from a machine with no
+// IPv6 route: "connection refused" on every system, not "network
+// unreachable" on some).
+static void connectFailed(Sock *s, int e)
+{
+    if (s->connectErr == 0 || connectRank(e) > connectRank(s->connectErr))
+    {
+        s->connectErr = e;
+    }
+}
+
 // The attempts under way are given up, but for keep (the one that won).
 static void endAttempts(Sock *s, sock_t keep = BAD_SOCKET)
 {
@@ -4106,7 +4146,7 @@ static void endAttempts(Sock *s, sock_t keep = BAD_SOCKET)
 
 // One step of a connect, SLICE_MS at most: "OK" (the Sock has its socket),
 // "AGAIN" and the seconds left, "TIMEOUT" (the deadline is for the whole
-// connect), or the error of the address that failed last.
+// connect), or the error of the address that got furthest (connectFailed).
 static RexxArrayObject connectStep(RexxMethodContext *context, Sock *s, double timeout)
 {
     bool hasDeadline = timeout >= 0;
@@ -4123,7 +4163,7 @@ static RexxArrayObject connectStep(RexxMethodContext *context, Sock *s, double t
             sock_t fd = socket(sa->sa_family, SOCK_STREAM, IPPROTO_TCP);
             if (fd == BAD_SOCKET)
             {
-                s->connectErr = lastError();
+                connectFailed(s, lastError());
                 continue;
             }
             prepareSocket(fd);
@@ -4132,7 +4172,7 @@ static RexxArrayObject connectStep(RexxMethodContext *context, Sock *s, double t
             {
                 if (connectedToItself(fd))
                 {
-                    s->connectErr = refusedError();
+                    connectFailed(s, refusedError());
                     closesock(fd);
                     continue;
                 }
@@ -4143,7 +4183,7 @@ static RexxArrayObject connectStep(RexxMethodContext *context, Sock *s, double t
             int e = lastError();
             if (!inProgress(e))
             {
-                s->connectErr = e;
+                connectFailed(s, e);
                 closesock(fd);
                 continue;
             }
@@ -4238,7 +4278,7 @@ static RexxArrayObject connectStep(RexxMethodContext *context, Sock *s, double t
                     s->fd = p[i].fd;
                     return statusResult(context, "OK");
                 }
-                s->connectErr = soerr;
+                connectFailed(s, soerr);
                 failed = true;
                 std::lock_guard<std::mutex> guard(s->mu);
                 closesock(p[i].fd);
@@ -4534,7 +4574,7 @@ static int setKeepIdle(sock_t fd, int seconds)
     }
   #endif
     // Before: idle time and interval together (the interval, Windows' usual
-    // second); this also turns keep-alive on.
+    // second); this also turns keep-alive on (socket_keep_option puts it back).
     struct tcp_keepalive ka;
     ka.onoff = 1;
     ka.keepalivetime = (u_long)seconds * 1000;
@@ -4576,24 +4616,14 @@ static int setKeepIdle(sock_t fd, int seconds)
 #endif
 }
 
-// nKeepAlive(value, idle): SO_KEEPALIVE. value 1 or 0 sets it, -1 only
-// asks; idle > 0, with value 1: the seconds without traffic before the first
-// probe, set first (if they cannot be set, an error, and nothing changed).
+// nKeepAlive(value): SO_KEEPALIVE. value 1 or 0 sets it, -1 only asks.
 // Returns "OK", 1 or 0 (the option as it is now).
-RexxMethod3(RexxArrayObject, socket_keepalive, CSELF, cself, int, value, int, idle)
+RexxMethod2(RexxArrayObject, socket_keepalive, CSELF, cself, int, value)
 {
     Sock *s = (Sock *)cself;
     if (s == nullptr || s->fd == BAD_SOCKET)
     {
         return closedResult(context);
-    }
-    if (value > 0 && idle > 0)
-    {
-        int err = setKeepIdle(s->fd, idle);
-        if (err != 0)
-        {
-            return errorResult(context, err);
-        }
     }
     if (value >= 0)
     {
@@ -4610,6 +4640,66 @@ RexxMethod3(RexxArrayObject, socket_keepalive, CSELF, cself, int, value, int, id
         return errorResult(context, lastError());
     }
     return statusResult(context, "OK", context->WholeNumber(flag ? 1 : 0));
+}
+
+// nKeepOption(which, value): keep-alive's three numbers. which "D": the
+// seconds without traffic before the first probe (setKeepIdle); "I": the
+// seconds between two probes that get no answer (TCP_KEEPINTVL); "C": how
+// many probes without an answer end the connection (TCP_KEEPCNT). "OK",
+// or the error (ENOPROTOOPT where the system has no such option for one
+// socket: OpenBSD; Windows before Windows 10 for the last two). None of
+// them turns keep-alive on or off.
+RexxMethod3(RexxArrayObject, socket_keep_option, CSELF, cself, CSTRING, which, int, value)
+{
+    Sock *s = (Sock *)cself;
+    if (s == nullptr || s->fd == BAD_SOCKET)
+    {
+        return closedResult(context);
+    }
+    if (which[0] == 'D' || which[0] == 'd')
+    {
+        // Windows' older way of setting it turns keep-alive on: as it was
+        int flag = 0;
+        socklen_type len = sizeof(flag);
+        bool known = getsockopt(s->fd, SOL_SOCKET, SO_KEEPALIVE, (char *)&flag, &len) == 0;
+        int err = setKeepIdle(s->fd, value);
+        if (known)
+        {
+            setsockopt(s->fd, SOL_SOCKET, SO_KEEPALIVE, (const char *)&flag, sizeof(flag));
+        }
+        if (err != 0)
+        {
+            return errorResult(context, err);
+        }
+        return statusResult(context, "OK");
+    }
+    bool interval = which[0] == 'I' || which[0] == 'i';
+    int option = -1;
+    if (interval)
+    {
+#ifdef TCP_KEEPINTVL
+        option = TCP_KEEPINTVL;
+#endif
+    }
+    else
+    {
+#ifdef TCP_KEEPCNT
+        option = TCP_KEEPCNT;
+#endif
+    }
+    if (option == -1)
+    {
+#ifdef _WIN32
+        return errorResult(context, WSAENOPROTOOPT);
+#else
+        return errorResult(context, ENOPROTOOPT);
+#endif
+    }
+    if (setsockopt(s->fd, IPPROTO_TCP, option, (const char *)&value, sizeof(value)) != 0)
+    {
+        return errorResult(context, lastError());
+    }
+    return statusResult(context, "OK");
 }
 
 // nLingerWait(timeout) (Socket~close with linger set, after nShutdown):
@@ -4734,6 +4824,486 @@ RexxMethod3(RexxArrayObject, sock_buffer_size, CSELF, cself, CSTRING, which, int
         return errorResult(context, lastError());
     }
     return statusResult(context, "OK", context->WholeNumber(size));
+}
+
+/*----------------------------------------------------------------------------*/
+/* option: the system's socket options by name                                */
+/*----------------------------------------------------------------------------*/
+
+// The options option(name [, value]) reaches (Socket, ServerSocket and
+// UDPSocket), by the names the systems give them. Each is compiled in where
+// the system's headers have it; whether the system then takes it for a given
+// socket is the system's business (its error is reported).
+enum OptKind
+{
+    OPT_BOOL,        // 1 or 0
+    OPT_INT,         // a whole number
+    OPT_BOOL_GET,    // 1 or 0, cannot be set
+    OPT_INT_GET,     // a whole number, cannot be set
+    OPT_TYPE,        // SO_TYPE: STREAM, DGRAM or RAW, cannot be set
+    OPT_ERROR,       // SO_ERROR: 0 or the error's name, cannot be set
+    OPT_TOS,         // IP_TOS and IPV6_TCLASS: one, by the socket's family
+    OPT_HOPS,        // IP_TTL and IPV6_UNICAST_HOPS: the same
+    OPT_KEEPIDLE,    // TCP_KEEPIDLE: its name and unit differ (setKeepIdle)
+    OPT_REXX         // answered by oosockets.cls (its attributes), not here
+};
+
+struct OptInfo
+{
+    const char *name;
+    int level;
+    int option;
+    OptKind kind;
+};
+
+// An option of the table that this system's headers do not have.
+static const int NO_OPTION = -0x7fffffff;
+
+#ifdef IPV6_UNICAST_HOPS
+  #define OO_IPV6_UNICAST_HOPS IPV6_UNICAST_HOPS
+#else
+  #define OO_IPV6_UNICAST_HOPS NO_OPTION
+#endif
+#ifdef IPV6_TCLASS
+  #define OO_IPV6_TCLASS IPV6_TCLASS
+#else
+  #define OO_IPV6_TCLASS NO_OPTION
+#endif
+#ifdef IPV6_V6ONLY
+  #define OO_IPV6_V6ONLY IPV6_V6ONLY
+#else
+  #define OO_IPV6_V6ONLY NO_OPTION
+#endif
+#ifdef IP_TOS
+  #define OO_IP_TOS IP_TOS
+#else
+  #define OO_IP_TOS NO_OPTION
+#endif
+#ifdef IP_TTL
+  #define OO_IP_TTL IP_TTL
+#else
+  #define OO_IP_TTL NO_OPTION
+#endif
+#ifdef SO_BROADCAST
+  #define OO_SO_BROADCAST SO_BROADCAST
+#else
+  #define OO_SO_BROADCAST NO_OPTION
+#endif
+#ifdef SO_DEBUG
+  #define OO_SO_DEBUG SO_DEBUG
+#else
+  #define OO_SO_DEBUG NO_OPTION
+#endif
+#ifdef SO_DONTROUTE
+  #define OO_SO_DONTROUTE SO_DONTROUTE
+#else
+  #define OO_SO_DONTROUTE NO_OPTION
+#endif
+#ifdef SO_ERROR
+  #define OO_SO_ERROR SO_ERROR
+#else
+  #define OO_SO_ERROR NO_OPTION
+#endif
+#ifdef SO_KEEPALIVE
+  #define OO_SO_KEEPALIVE SO_KEEPALIVE
+#else
+  #define OO_SO_KEEPALIVE NO_OPTION
+#endif
+#ifdef SO_OOBINLINE
+  #define OO_SO_OOBINLINE SO_OOBINLINE
+#else
+  #define OO_SO_OOBINLINE NO_OPTION
+#endif
+#ifdef SO_RCVBUF
+  #define OO_SO_RCVBUF SO_RCVBUF
+#else
+  #define OO_SO_RCVBUF NO_OPTION
+#endif
+#ifdef SO_RCVLOWAT
+  #define OO_SO_RCVLOWAT SO_RCVLOWAT
+#else
+  #define OO_SO_RCVLOWAT NO_OPTION
+#endif
+#ifdef SO_REUSEADDR
+  #define OO_SO_REUSEADDR SO_REUSEADDR
+#else
+  #define OO_SO_REUSEADDR NO_OPTION
+#endif
+#ifdef SO_REUSEPORT
+  #define OO_SO_REUSEPORT SO_REUSEPORT
+#else
+  #define OO_SO_REUSEPORT NO_OPTION
+#endif
+#ifdef SO_SNDBUF
+  #define OO_SO_SNDBUF SO_SNDBUF
+#else
+  #define OO_SO_SNDBUF NO_OPTION
+#endif
+#ifdef SO_SNDLOWAT
+  #define OO_SO_SNDLOWAT SO_SNDLOWAT
+#else
+  #define OO_SO_SNDLOWAT NO_OPTION
+#endif
+#ifdef SO_TYPE
+  #define OO_SO_TYPE SO_TYPE
+#else
+  #define OO_SO_TYPE NO_OPTION
+#endif
+#ifdef SO_USELOOPBACK
+  #define OO_SO_USELOOPBACK SO_USELOOPBACK
+#else
+  #define OO_SO_USELOOPBACK NO_OPTION
+#endif
+#ifdef TCP_KEEPCNT
+  #define OO_TCP_KEEPCNT TCP_KEEPCNT
+#else
+  #define OO_TCP_KEEPCNT NO_OPTION
+#endif
+#ifdef TCP_KEEPINTVL
+  #define OO_TCP_KEEPINTVL TCP_KEEPINTVL
+#else
+  #define OO_TCP_KEEPINTVL NO_OPTION
+#endif
+#ifdef TCP_NODELAY
+  #define OO_TCP_NODELAY TCP_NODELAY
+#else
+  #define OO_TCP_NODELAY NO_OPTION
+#endif
+#if defined(_WIN32) || defined(TCP_KEEPIDLE) || defined(TCP_KEEPALIVE) || defined(TCP_KEEPALIVE_THRESHOLD)
+  #define OO_TCP_KEEPIDLE 0
+#else
+  #define OO_TCP_KEEPIDLE NO_OPTION
+#endif
+
+// Every name ooSockets knows, the same on every system (the union of what
+// the systems have), in the order of the names: a program that names one
+// of them is right everywhere, and where the system has no such option
+// (NO_OPTION here, or the system says so) that is the system's refusal,
+// ENOPROTOOPT, not the program's mistake.
+static const OptInfo optionTable[] =
+{
+    {"IPV6_TCLASS",     0,            0,                  OPT_TOS},
+    {"IPV6_UNICAST_HOPS", 0,          0,                  OPT_HOPS},
+    {"IPV6_V6ONLY",     IPPROTO_IPV6, OO_IPV6_V6ONLY,     OPT_BOOL_GET},
+    {"IP_TOS",          0,            0,                  OPT_TOS},
+    {"IP_TTL",          0,            0,                  OPT_HOPS},
+    {"SO_BROADCAST",    SOL_SOCKET,   OO_SO_BROADCAST,    OPT_BOOL},
+    {"SO_DEBUG",        SOL_SOCKET,   OO_SO_DEBUG,        OPT_BOOL},
+    {"SO_DONTROUTE",    SOL_SOCKET,   OO_SO_DONTROUTE,    OPT_BOOL},
+    {"SO_ERROR",        SOL_SOCKET,   OO_SO_ERROR,        OPT_ERROR},
+    {"SO_KEEPALIVE",    SOL_SOCKET,   OO_SO_KEEPALIVE,    OPT_BOOL},
+    {"SO_LINGER",       0,            0,                  OPT_REXX},
+    {"SO_OOBINLINE",    SOL_SOCKET,   OO_SO_OOBINLINE,    OPT_BOOL},
+    {"SO_RCVBUF",       SOL_SOCKET,   OO_SO_RCVBUF,       OPT_INT},
+    {"SO_RCVLOWAT",     SOL_SOCKET,   OO_SO_RCVLOWAT,     OPT_INT},
+    {"SO_RCVTIMEO",     0,            0,                  OPT_REXX},
+    {"SO_REUSEADDR",    0,            0,                  OPT_REXX},
+    {"SO_REUSEPORT",    0,            0,                  OPT_REXX},
+    {"SO_SNDBUF",       SOL_SOCKET,   OO_SO_SNDBUF,       OPT_INT},
+    {"SO_SNDLOWAT",     SOL_SOCKET,   OO_SO_SNDLOWAT,     OPT_INT},
+    {"SO_SNDTIMEO",     0,            0,                  OPT_REXX},
+    {"SO_TYPE",         SOL_SOCKET,   OO_SO_TYPE,         OPT_TYPE},
+    {"SO_USELOOPBACK",  SOL_SOCKET,   OO_SO_USELOOPBACK,  OPT_BOOL},
+    {"TCP_KEEPCNT",     IPPROTO_TCP,  OO_TCP_KEEPCNT,     OPT_INT},
+    {"TCP_KEEPIDLE",    IPPROTO_TCP,  OO_TCP_KEEPIDLE,    OPT_KEEPIDLE},
+    {"TCP_KEEPINTVL",   IPPROTO_TCP,  OO_TCP_KEEPINTVL,   OPT_INT},
+    {"TCP_NODELAY",     IPPROTO_TCP,  OO_TCP_NODELAY,     OPT_BOOL},
+};
+
+static const OptInfo *findOption(const char *name)
+{
+    for (const OptInfo &o : optionTable)
+    {
+        if (strcmp(o.name, name) == 0)
+        {
+            return &o;
+        }
+    }
+    return nullptr;
+}
+
+// The seconds before the first keep-alive probe, as the system has them.
+static int getKeepIdle(sock_t fd, int *seconds)
+{
+    int value = 0;
+    socklen_type len = sizeof(value);
+#if defined(__APPLE__) && defined(TCP_KEEPALIVE)
+    if (getsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, (char *)&value, &len) != 0)
+    {
+        return lastError();
+    }
+#elif defined(TCP_KEEPIDLE)
+    if (getsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, (char *)&value, &len) != 0)
+    {
+        return lastError();
+    }
+#elif defined(TCP_KEEPALIVE_THRESHOLD)
+    if (getsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE_THRESHOLD, (char *)&value, &len) != 0)
+    {
+        return lastError();
+    }
+    value /= 1000;
+#else
+    (void)fd;
+    (void)len;
+  #ifdef _WIN32
+    return WSAENOPROTOOPT;
+  #else
+    return ENOPROTOOPT;
+  #endif
+#endif
+    *seconds = value;
+    return 0;
+}
+
+// IP_TOS and IPV6_TCLASS are one option, and so are IP_TTL and
+// IPV6_UNICAST_HOPS: which of the two a socket has depends on its family,
+// and that on the order of the resolver's addresses, which differs between
+// systems. Either name is the one of the socket's family; set, also the
+// other where the system takes it (an IPv6 socket that carries IPv4, with
+// mapped addresses, marks its packets by IPv4's).
+struct OptPair
+{
+    int level;
+    int option;
+};
+
+static void optionPairs(OptKind kind, sock_t fd, bool named6, OptPair &first, OptPair &second)
+{
+    OptPair v4 = {IPPROTO_IP, kind == OPT_TOS ? OO_IP_TOS : OO_IP_TTL};
+    OptPair v6 = {IPPROTO_IPV6, kind == OPT_TOS ? OO_IPV6_TCLASS : OO_IPV6_UNICAST_HOPS};
+    struct sockaddr_storage me;
+    socklen_type meLen = sizeof(me);
+    bool is6 = named6;                       // a socket with no address yet: as named
+    if (fd != BAD_SOCKET && getsockname(fd, (struct sockaddr *)&me, &meLen) == 0 &&
+        (me.ss_family == AF_INET || me.ss_family == AF_INET6))
+    {
+        is6 = me.ss_family == AF_INET6;
+    }
+    first = is6 ? v6 : v4;
+    second = is6 ? v4 : v6;
+}
+
+static int getPair(sock_t fd, const OptPair &p, int *value)
+{
+    if (p.option == NO_OPTION)
+    {
+#ifdef _WIN32
+        return WSAENOPROTOOPT;
+#else
+        return ENOPROTOOPT;
+#endif
+    }
+    socklen_type len = sizeof(*value);
+    return getsockopt(fd, p.level, p.option, (char *)value, &len) == 0 ? 0 : lastError();
+}
+
+static int setPair(sock_t fd, const OptPair &p, int value)
+{
+    if (p.option == NO_OPTION)
+    {
+#ifdef _WIN32
+        return WSAENOPROTOOPT;
+#else
+        return ENOPROTOOPT;
+#endif
+    }
+    return setsockopt(fd, p.level, p.option, (const char *)&value, sizeof(value)) == 0 ? 0 : lastError();
+}
+
+// nOptions (.Socket~options): a StringTable of every name of the table,
+// the same on every system, with the value the system gives the option of
+// a new socket: asked, at every call, of a scratch socket of each kind,
+// and taken from the first that answers, in the order TCP over IPv4, TCP
+// over IPv6, UDP over IPv4, UDP over IPv6. .nil: no socket of this system
+// (as it is configured) answers. The headers alone do not say: Windows'
+// define SO_RCVLOWAT, which it does not have, and an older Windows 10 has
+// not the keep-alive options its SDK names. The names oosockets.cls
+// answers, SO_TYPE and SO_ERROR are .nil here: oosockets.cls sets them.
+RexxMethod0(RexxObjectPtr, socket_options)
+{
+    sock_t scratch[4];
+    scratch[0] = socket(AF_INET, SOCK_STREAM, 0);
+    scratch[1] = socket(AF_INET6, SOCK_STREAM, 0);
+    scratch[2] = socket(AF_INET, SOCK_DGRAM, 0);
+    scratch[3] = socket(AF_INET6, SOCK_DGRAM, 0);
+    RexxStringTableObject all = context->NewStringTable();
+    for (const OptInfo &o : optionTable)
+    {
+        RexxObjectPtr value = context->Nil();
+        if (o.kind != OPT_REXX && o.kind != OPT_TYPE && o.kind != OPT_ERROR && o.option != NO_OPTION)
+        {
+            for (sock_t fd : scratch)
+            {
+                if (fd == BAD_SOCKET)
+                {
+                    continue;
+                }
+                int now = 0;
+                bool read;
+                if (o.kind == OPT_KEEPIDLE)
+                {
+                    read = getKeepIdle(fd, &now) == 0;
+                }
+                else if (o.kind == OPT_TOS || o.kind == OPT_HOPS)
+                {
+                    OptPair first, second;
+                    optionPairs(o.kind, fd, false, first, second);
+                    read = getPair(fd, first, &now) == 0 || getPair(fd, second, &now) == 0;
+                }
+                else
+                {
+                    socklen_type len = sizeof(now);
+                    read = getsockopt(fd, o.level, o.option, (char *)&now, &len) == 0;
+                }
+                if (read)
+                {
+                    if (o.kind == OPT_BOOL || o.kind == OPT_BOOL_GET)
+                    {
+                        now = now ? 1 : 0;
+                    }
+                    value = context->WholeNumber(now);
+                    break;
+                }
+            }
+        }
+        context->StringTablePut(all, value, o.name);
+    }
+    for (sock_t fd : scratch)
+    {
+        if (fd != BAD_SOCKET)
+        {
+            closesock(fd);
+        }
+    }
+    return (RexxObjectPtr)all;
+}
+
+// nOption(name, set, value): one option of the table, of the socket of a
+// Socket, a ServerSocket or a UDPSocket. set 1: value is set first. Returns
+// "OK" and the value the system says the option has now; "UNKNOWN" (no such
+// name), "REXX" (oosockets.cls answers it), "READONLY" (it cannot be set),
+// "BOOLEAN" (it takes 1 or 0 only), "MISSING" and ENOPROTOOPT's number (a
+// name of the table this system has no option for), or the system's error.
+RexxMethod4(RexxArrayObject, sock_option, CSELF, cself, CSTRING, name, int, set, int, value)
+{
+    const OptInfo *o = findOption(name);
+    if (o == nullptr)
+    {
+        return statusResult(context, "UNKNOWN");
+    }
+    if (o->kind == OPT_REXX)
+    {
+        return statusResult(context, "REXX");
+    }
+    if (set && (o->kind == OPT_BOOL_GET || o->kind == OPT_INT_GET || o->kind == OPT_TYPE || o->kind == OPT_ERROR))
+    {
+        return statusResult(context, "READONLY");
+    }
+    if (set && o->kind == OPT_BOOL && value != 0 && value != 1)
+    {
+        return statusResult(context, "BOOLEAN");
+    }
+    if (o->option == NO_OPTION)
+    {
+#ifdef _WIN32
+        return statusResult(context, "MISSING", context->WholeNumber(WSAENOPROTOOPT));
+#else
+        return statusResult(context, "MISSING", context->WholeNumber(ENOPROTOOPT));
+#endif
+    }
+    Sock *s = (Sock *)cself;
+    if (s == nullptr || s->fd == BAD_SOCKET)
+    {
+        return closedResult(context);
+    }
+    if (o->kind == OPT_KEEPIDLE)
+    {
+        if (set)
+        {
+            // Windows' older way of setting it turns keep-alive on: as it was
+            int flag = 0;
+            socklen_type flagLen = sizeof(flag);
+            bool known = getsockopt(s->fd, SOL_SOCKET, SO_KEEPALIVE, (char *)&flag, &flagLen) == 0;
+            int err = setKeepIdle(s->fd, value);
+            if (known)
+            {
+                setsockopt(s->fd, SOL_SOCKET, SO_KEEPALIVE, (const char *)&flag, sizeof(flag));
+            }
+            if (err != 0)
+            {
+                return errorResult(context, err);
+            }
+        }
+        int seconds = 0;
+        int err = getKeepIdle(s->fd, &seconds);
+        if (err != 0)
+        {
+            if (set)
+            {
+                return statusResult(context, "OK", context->WholeNumber(value));   // set, and cannot be read
+            }
+            return errorResult(context, err);
+        }
+        return statusResult(context, "OK", context->WholeNumber(seconds));
+    }
+    if (o->kind == OPT_TOS || o->kind == OPT_HOPS)
+    {
+        OptPair first, second;
+        optionPairs(o->kind, s->fd, strncmp(o->name, "IPV6_", 5) == 0, first, second);
+        if (set)
+        {
+            int err = setPair(s->fd, first, value);
+            if (setPair(s->fd, second, value) != 0 && err != 0)
+            {
+                return errorResult(context, err);        // neither: the error of the socket's own
+            }
+        }
+        int now = 0;
+        int err = getPair(s->fd, first, &now);
+        if (err != 0 && getPair(s->fd, second, &now) != 0)
+        {
+            return errorResult(context, err);
+        }
+        return statusResult(context, "OK", context->WholeNumber(now));
+    }
+    if (set)
+    {
+        int v = value;
+        if (setsockopt(s->fd, o->level, o->option, (const char *)&v, sizeof(v)) != 0)
+        {
+            return errorResult(context, lastError());
+        }
+    }
+    int now = 0;
+    socklen_type len = sizeof(now);
+    if (getsockopt(s->fd, o->level, o->option, (char *)&now, &len) != 0)
+    {
+        return errorResult(context, lastError());
+    }
+    if (o->kind == OPT_TYPE)
+    {
+        const char *type = now == SOCK_STREAM ? "STREAM" : now == SOCK_DGRAM ? "DGRAM" : now == SOCK_RAW ? "RAW" : "";
+        if (type[0] == '\0')
+        {
+            return statusResult(context, "OK", context->WholeNumber(now));
+        }
+        return statusResult(context, "OK", context->String(type));
+    }
+    if (o->kind == OPT_ERROR && now != 0)
+    {
+        // by its name, the same on every system (ECONNREFUSED is 111, 61 or 10061)
+        ErrInfo e = errInfo(now);
+        if (e.name != nullptr && e.name[0] != '\0')
+        {
+            return statusResult(context, "OK", context->String(e.name));
+        }
+    }
+    if (o->kind == OPT_BOOL || o->kind == OPT_BOOL_GET)
+    {
+        now = now ? 1 : 0;
+    }
+    return statusResult(context, "OK", context->WholeNumber(now));
 }
 
 // nShutdown: no more output (the peer reads end of stream).
@@ -5855,6 +6425,40 @@ RexxMethod2(RexxArrayObject, udp_receive, CSELF, cself, double, timeout)
 #endif
         return errorResult(context, e);
     }
+}
+
+// nAvailable: "OK" and the size of the next datagram, 0 if none waits (or
+// the socket is closed). Looked at, not taken: the system's own count
+// (FIONREAD) is of every datagram that waits on Windows, and has the
+// addresses in it on macOS.
+RexxMethod1(RexxArrayObject, udp_available, CSELF, cself)
+{
+    Sock *s = (Sock *)cself;
+    if (s == nullptr || s->fd == BAD_SOCKET || s->closing)
+    {
+        return statusResult(context, "OK", context->WholeNumber(0));
+    }
+    std::vector<char> buf(65536);
+    sock_t fds[2] = {peerSocket(s), s->helper};
+#ifdef MCAST_SPLIT
+    if (s->only != 0)
+    {
+        fds[1] = BAD_SOCKET;
+    }
+#endif
+    for (sock_t fd : fds)
+    {
+        if (fd == BAD_SOCKET)
+        {
+            continue;
+        }
+        long n = (long)recv(fd, buf.data(), (int)buf.size(), MSG_PEEK);
+        if (n > 0)
+        {
+            return statusResult(context, "OK", context->WholeNumber(n));
+        }
+    }
+    return statusResult(context, "OK", context->WholeNumber(0));
 }
 
 // nBroadcast(value): SO_BROADCAST. value 1 or 0 sets it, -1 only asks.
@@ -8584,9 +9188,12 @@ static RexxMethodEntry oosockets_methods[] =
     REXX_METHOD(socket_shutdown, socket_shutdown),
     REXX_METHOD(socket_nodelay,  socket_nodelay),
     REXX_METHOD(socket_keepalive, socket_keepalive),
+    REXX_METHOD(socket_keep_option, socket_keep_option),
     REXX_METHOD(socket_linger_wait, socket_linger_wait),
     REXX_METHOD(socket_abort,    socket_abort),
     REXX_METHOD(sock_buffer_size, sock_buffer_size),
+    REXX_METHOD(sock_option,     sock_option),
+    REXX_METHOD(socket_options,  socket_options),
     REXX_METHOD(socket_resolve,  socket_resolve),
     REXX_METHOD(sockets_poll,    sockets_poll),
     REXX_METHOD(sock_close,      sock_close),
@@ -8604,6 +9211,7 @@ static RexxMethodEntry oosockets_methods[] =
     REXX_METHOD(udp_connect,     udp_connect),
     REXX_METHOD(udp_send,        udp_send),
     REXX_METHOD(udp_receive,     udp_receive),
+    REXX_METHOD(udp_available,   udp_available),
     REXX_METHOD(udp_broadcast,   udp_broadcast),
     REXX_METHOD(mcast_group,     mcast_group),
     REXX_METHOD(mcast_option,    mcast_option),

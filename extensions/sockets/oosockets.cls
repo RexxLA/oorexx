@@ -77,7 +77,7 @@
 /* Socket: a connected TCP socket, either end                                 */
 /*============================================================================*/
 
-::class Socket public subclass InputOutputStream inherit SocketOutput
+::class Socket public subclass InputOutputStream inherit SocketOutput OptionsByName
 
 /* ---- the native layer (oosockets.cpp) ---------------------------------- */
 ::method nConnect  private external "LIBRARY oosockets socket_connect"
@@ -89,9 +89,13 @@
 ::method nShutdown private unguarded external "LIBRARY oosockets socket_shutdown"
 ::method nNoDelay  private unguarded external "LIBRARY oosockets socket_nodelay"
 ::method nKeepAlive private unguarded external "LIBRARY oosockets socket_keepalive"
+::method nKeepOption private unguarded external "LIBRARY oosockets socket_keep_option"
 ::method nLingerWait private unguarded external "LIBRARY oosockets socket_linger_wait"
 ::method nAbort    private unguarded external "LIBRARY oosockets socket_abort"
 ::method nBufferSize private unguarded external "LIBRARY oosockets sock_buffer_size"
+::method nOption    private unguarded external "LIBRARY oosockets sock_option"
+::method optionWho  private unguarded
+  return "Socket"
 ::method nClose    private unguarded external "LIBRARY oosockets sock_close"
 ::method nFree     private external "LIBRARY oosockets sock_free"
 ::method nAddress  private unguarded external "LIBRARY oosockets sock_address"
@@ -111,6 +115,26 @@
   prefix = "Socket error:"
   if self == .TLSSocket | self~isSubclassOf(.TLSSocket) then prefix = "TLS error:"
   raise syntax 48.900 array(prefix r[2] "("host")", r[3], r[4], r[5], r[6])
+
+/** A StringTable of every name option knows, the same on every system
+    (see OptionsByName, below), with the value the option of a new Socket
+    has on this system; .nil for an option this system has not (as it is
+    configured), and where no value is known (SO_ERROR; TCP_KEEPIDLE on a
+    Windows that sets it and cannot read it). A new table at every call. */
+::method options class
+  all = self~nOptions
+  all["SO_ERROR"] = .nil
+  all["SO_KEEPALIVE"] = 0
+  all["SO_LINGER"] = "0 0"
+  all["SO_RCVTIMEO"] = 0
+  all["SO_REUSEADDR"] = 0
+  all["SO_REUSEPORT"] = 0
+  all["SO_SNDTIMEO"] = 0
+  all["SO_TYPE"] = "STREAM"
+  all["TCP_NODELAY"] = 0
+  return all
+
+::method nOptions class private external "LIBRARY oosockets socket_options"
 
 ::method nPoll class private external "LIBRARY oosockets sockets_poll"
 
@@ -162,9 +186,11 @@ halted:
   -- A Socket is ready by what its own buffer has. First, without
   -- waiting, what was kept to send goes out (it may be the request whose
   -- reply is waited for) and what has arrived comes in, TLS's too.
+  -- A Socket that a read in another activity is waiting on is left to
+  -- that read: it is not ready, and select does not wait for it.
   if reading then
     do o over list
-      if o~isA(.Socket) then o~fillNow(.true)
+      if o~isA(.Socket) then if \o~readBusy then o~fillNow(.true)
     end
   loop
     -- Those ready by what oosockets.cls itself knows, and then the
@@ -176,7 +202,17 @@ halted:
     end
     wait = left
     if some then wait = 0
-    r = self~nPoll(list, kinds, nativeMode, wait)
+    asked = list; askedKinds = kinds; at = .nil
+    if reading then do
+      -- not asked of the system: it would say "ready" for what is the
+      -- other read's, time and again
+      asked = .array~new; askedKinds = ""; at = .array~new
+      do i = 1 to list~items
+        if list[i]~isA(.Socket) then if list[i]~readBusy then iterate
+        asked~append(list[i]); askedKinds ||= kinds~subchar(i); at~append(i)
+      end
+    end
+    r = self~nPoll(asked, askedKinds, nativeMode, wait)
     flagged = .array~new(list~items)
     select
       when r[1] == "TIMEOUT" then if \some then return .array~new
@@ -187,9 +223,12 @@ halted:
         -- its buffer says whether that made it ready (a part of a line,
         -- or of a TLS record, does not); the others are ready.
         do i over r[2]
-          o = list[i]
-          if reading, o~isA(.Socket) then o~fillNow(.false)
-          else flagged[i] = .true
+          o = asked[i]
+          if reading, o~isA(.Socket) then do
+            if \o~readBusy then o~fillNow(.false)
+          end
+          else if at == .nil then flagged[i] = .true
+          else flagged[at[i]] = .true
         end
       end
       otherwise
@@ -210,13 +249,15 @@ halted:
 
 /** new(host, port [, connectTimeout]): connects. port is a number, or a
     service name ("http"). connectTimeout in seconds (fractions allowed);
-    without it, the system's. */
+    without it, the system's. In place of host, an array (or another
+    collection) of addresses or names: they are tried in the order given,
+    and the first that answers is the connection. */
 ::method init
-  expose buffer atEnd closed st desc name lineEnd readTimeout writeTimeout peerHost peerPort tls keepIdle linger
+  expose buffer atEnd closed st desc name lineEnd readTimeout writeTimeout peerHost peerPort tls keepIdle keepInterval keepCount linger
   signal on halt name halted          -- to the caller: see "halted" below
   self~init:super
   buffer = ""; atEnd = .false; closed = .false
-  keepIdle = .nil; linger = .nil
+  keepIdle = .nil; keepInterval = .nil; keepCount = .nil; linger = .nil
   st = "READY"; desc = "READY:"
   lineEnd = "0d0a"x
   readTimeout = .nil; writeTimeout = .nil
@@ -231,6 +272,20 @@ halted:
   end
 
   use strict arg host, port, connectTimeout = .nil
+  -- In place of the host, a collection of addresses (or names): tried in
+  -- the order given.
+  addresses = .nil
+  if host~isA(.Collection) then do
+    addresses = host~makeArray
+    if addresses~items == 0 then raise syntax 88.900 array("Socket~new: the collection of addresses must not be empty")
+    do i = 1 to addresses~items
+      a = addresses[i]
+      if a~isA(.String) then
+        if a \== "", a~verify(" " || "09"x, "M") == 0 then iterate
+      raise syntax 88.900 array("Socket~new: address" i "must be an address or a name; found" a)
+    end
+    host = addresses~makeString("L", ", ")
+  end
   host = host~string; port = port~string
   if host == "" then raise syntax 88.900 array("Socket~new: the host must not be empty")
   if port~dataType("W") then do
@@ -244,16 +299,17 @@ halted:
 
   name = hostAndPort(host, port)
   peerHost = host; peerPort = port
-  -- For the tests of how several addresses are tried (oosockets.cpp,
-  -- connectStep): the addresses to try instead of host's, in this order.
-  addresses = .local["OOSOCKETS.TEST.ADDRESSES"]
   if addresses == .nil then r = self~nConnect(host, port, timeout, 0)
-  else r = self~nConnect(addresses~string, port, timeout, 1)
+  else r = self~nConnect(addresses~makeString("L", " "), port, timeout, 1)
   loop while r[1] == "AGAIN"                 -- see "HALT" in oosockets.cpp
     r = self~nConnectMore(r[2])
   end
   select
-    when r[1] == "OK" then nop
+    when r[1] == "OK" then
+      if addresses \== .nil then do           -- the one that answered
+        peerHost = self~remoteAddress
+        name = hostAndPort(peerHost, port)
+      end
     when r[1] == "TIMEOUT" then
       raise syntax 48.900 array(errorPrefix(self) "timed out (" || host || ", port" port")", "ETIMEDOUT", 0, "", "SOCKET")
     otherwise
@@ -359,21 +415,45 @@ halted:
   raise propagate
 
 /** chars: the bytes that have arrived; 1 if none have yet but the
-    connection is open (more may come); 0 at its end. Never waits. */
-::method chars
-  expose buffer atEnd closed st
-  if buffer == "", \(atEnd | closed), st \== "ERROR" then self~fill(0, .true)
+    connection is open (more may come); 0 at its end. Never waits: not
+    for a read that waits in another activity either (what arrives then
+    is that read's, and the answer is 1). */
+::method chars unguarded
+  expose buffer atEnd closed st busy
   if buffer \== "" then return buffer~length
   if atEnd | closed | st == "ERROR" then return 0
-  return 1
+  if busy == .true then return 1
+  return self~look("C")
 
 /** lines: 1 while the connection can still deliver a line, 0 at its end.
-    Never waits. */
-::method lines
-  expose buffer atEnd closed st
+    Never waits, as chars. */
+::method lines unguarded
+  expose buffer atEnd closed st busy
   use strict arg option = "N"
-  if buffer == "", \(atEnd | closed), st \== "ERROR" then self~fill(0, .true)
   if buffer \== "" then return 1
+  if atEnd | closed | st == "ERROR" then return 0
+  if busy == .true then return 1
+  return self~look("L")
+
+/** available: the bytes read and charIn can return without waiting; 0 if
+    none have arrived, and at the end. Never waits, as chars. */
+::method available unguarded
+  expose buffer busy
+  if busy == .true then return buffer~length
+  return self~look("A")
+
+-- chars, lines and available: what has arrived comes into the buffer,
+-- without waiting, and then the answer.
+::method look private
+  expose buffer atEnd closed st
+  use arg what
+  if \(atEnd | closed), st \== "ERROR" then
+    if what == "A" | buffer == "" then self~fill(0, .true)
+  if what == "A" then return buffer~length
+  if buffer \== "" then do
+    if what == "C" then return buffer~length
+    return 1
+  end
   if atEnd | closed | st == "ERROR" then return 0
   return 1
 
@@ -593,35 +673,85 @@ halted:
   end
 
 /** .false (the default): a connection without traffic is never checked.
-    .true: the system probes the peer now and then (TCP keep-alive, with
-    the system's timings: typically the first probe after two hours), and
-    a peer that is gone makes the next read or write fail. A number of
-    seconds (more than 1): .true, with the first probe after that long
-    without traffic; where the system cannot set that for one socket,
-    SYNTAX 48.900 (ENOPROTOOPT) and nothing changes. Reads back as .false,
-    .true, or the seconds if they were ever set on this socket (they
-    stay). 1 and 0 are .true and .false. */
+    .true: the system probes the peer now and then (TCP keep-alive), and a
+    peer that is gone makes a waiting read, or the next read or write,
+    fail. When and how often: keepAliveIdle, keepAliveInterval and
+    keepAliveCount, each the system's own until it is set (typically the
+    first probe after two hours). 1 and 0 are .true and .false. */
 ::attribute keepAlive get unguarded
-  expose keepIdle
-  r = self~nKeepAlive(-1, 0)
+  r = self~nKeepAlive(-1)
   if r[1] \== "OK" then return .false
-  if r[2] \== 1 then return .false
-  if keepIdle \== .nil then return keepIdle
-  return .true
+  return r[2] == 1
 ::attribute keepAlive set unguarded
-  expose keepIdle
   use strict arg value
   select
-    when value == .true then r = self~nKeepAlive(1, 0)
-    when value == .false then r = self~nKeepAlive(0, 0)
-    when value~isA(.String), value~dataType("W"), value > 1 then do
-      r = self~nKeepAlive(1, value + 0)
-      if r[1] == "OK" then keepIdle = value + 0
-    end
+    when value == .true then r = self~nKeepAlive(1)
+    when value == .false then r = self~nKeepAlive(0)
     otherwise
-      raise syntax 88.900 array("Socket~keepAlive=: the value must be .true, .false or a whole number of seconds greater than 1; found" value)
+      raise syntax 88.900 array("Socket~keepAlive=: the value must be .true or .false; found" value)
   end
   if r[1] \== "OK" then self~optionFailed(r)
+
+/** The seconds without traffic before the first keep-alive probe: a whole
+    number, 1 or more. Reads back what was set, or .nil while it is the
+    system's own (often two hours). It counts once keepAlive is .true, and
+    does not turn the probes on itself. Where the system cannot set it for
+    one socket (OpenBSD), SYNTAX 48.900 (ENOPROTOOPT). */
+::attribute keepAliveIdle get unguarded
+  expose keepIdle
+  return keepIdle
+::attribute keepAliveIdle set unguarded
+  expose keepIdle
+  use strict arg value
+  if \value~isA(.String) then signal bad
+  if \value~dataType("W") then signal bad
+  if value < 1 then signal bad
+  r = self~nKeepOption("D", value + 0)
+  if r[1] \== "OK" then self~optionFailed(r)
+  keepIdle = value + 0
+  return
+bad:
+  raise syntax 88.900 array("Socket~keepAliveIdle=: the value must be a whole number of seconds, 1 or more; found" value)
+
+/** The seconds between two keep-alive probes that get no answer
+    (TCP_KEEPINTVL): a whole number, 1 or more. Reads back what was set, or
+    .nil while it is the system's own (often 75 seconds). Where the system
+    cannot set it for one socket, SYNTAX 48.900 (ENOPROTOOPT). See
+    keepAlive, which turns the probes on. */
+::attribute keepAliveInterval get unguarded
+  expose keepInterval
+  return keepInterval
+::attribute keepAliveInterval set unguarded
+  expose keepInterval
+  use strict arg value
+  if \value~isA(.String) then signal bad
+  if \value~dataType("W") then signal bad
+  if value < 1 then signal bad
+  r = self~nKeepOption("I", value + 0)
+  if r[1] \== "OK" then self~optionFailed(r)
+  keepInterval = value + 0
+  return
+bad:
+  raise syntax 88.900 array("Socket~keepAliveInterval=: the value must be a whole number of seconds, 1 or more; found" value)
+
+/** How many keep-alive probes without an answer end the connection
+    (TCP_KEEPCNT): a whole number, 1 or more. Reads back what was set, or
+    .nil while it is the system's own. As keepAliveInterval. */
+::attribute keepAliveCount get unguarded
+  expose keepCount
+  return keepCount
+::attribute keepAliveCount set unguarded
+  expose keepCount
+  use strict arg value
+  if \value~isA(.String) then signal bad
+  if \value~dataType("W") then signal bad
+  if value < 1 then signal bad
+  r = self~nKeepOption("C", value + 0)
+  if r[1] \== "OK" then self~optionFailed(r)
+  keepCount = value + 0
+  return
+bad:
+  raise syntax 88.900 array("Socket~keepAliveCount=: the value must be a whole number of probes, 1 or more; found" value)
 
 /** .nil (the default): close returns at once, and the system goes on
     sending what was written; the program does not learn whether it
@@ -744,22 +874,36 @@ halted:
 
 -- select: ready without asking the system?
 ::method readyNow package unguarded
-  expose buffer atEnd closed st
+  expose buffer atEnd closed st busy
   use arg mode
   if atEnd | closed | st == "ERROR" then return .true
+  if busy == .true then return .false        -- what arrives is that read's
   if mode == "R" then return buffer \== ""
   if mode == "L" then return buffer~pos("0a"x) > 0
   return .false
 
+-- select: is a read of this socket waiting, in another activity? Then
+-- select leaves the socket to it: it would have to wait for that read
+-- (fillNow is guarded), longer than its own timeout.
+::method readBusy package unguarded
+  expose busy
+  return busy == .true
+
 -- select: what has arrived comes into the buffer, without waiting;
--- before that (first), what was kept to send goes out.
+-- before that (first), what was kept to send goes out, as much of it as
+-- goes without waiting (the rest, before the next read).
 ::method fillNow package
   expose atEnd closed st
   signal on halt name halted
   use arg first
   if atEnd | closed | st == "ERROR" then return
-  if first, self~keptLength > 0 then
-    if \self~sendKept then return
+  if first, self~keptLength > 0 then do
+    r = self~sendAllKept(0)
+    if r[1] \== "OK", r[1] \== "TIMEOUT" then do
+      self~failed(r)
+      return
+    end
+  end
   self~fill(0, .true)
   return
 halted:
@@ -825,9 +969,25 @@ halted:
 -- A read whose readTimeout is 0 is not a poll: its NOTREADY has its
 -- description, as with any other timeout.
 ::method fill private
+  expose busy
+  signal on halt name halted
+  signal on syntax name halted
+  use arg timeout, poll = .false
+  -- busy: this read may wait (select, chars and lines in another activity
+  -- do not wait for it)
+  busy = \poll
+  if busy, timeout \== .nil then busy = timeout > 0
+  r = self~fillWaiting(timeout, poll)
+  busy = .false
+  return r
+halted:
+  busy = .false
+  raise propagate
+
+::method fillWaiting private
   expose buffer atEnd closed st desc
   signal on halt name halted
-  use arg timeout, poll = .false
+  use arg timeout, poll
   if closed then do
     st = "NOTREADY"; desc = "NOTREADY:closed"
     return "ERROR"
@@ -927,6 +1087,68 @@ halted:
   use arg r
   st = "ERROR"; desc = ("ERROR:" || r[3] r[2])~strip
 
+-- option's names that are this class's attributes (OptionsByName).
+::method optionOfMine private unguarded
+  expose linger readTimeout writeTimeout
+  use arg name, set, value
+  select case name
+    when "SO_RCVTIMEO" then return optionMilliseconds("Socket", name, set, readTimeout, "readTimeout")
+    when "SO_SNDTIMEO" then return optionMilliseconds("Socket", name, set, writeTimeout, "writeTimeout")
+    when "SO_REUSEADDR", "SO_REUSEPORT" then return optionReuse("Socket", name, set, 0)
+    when "SO_LINGER" then do
+      if set then do
+        -- "onoff seconds", as the system's structure
+        if \value~isA(.String) then signal badLinger
+        parse var value onOff seconds rest
+        if rest \== "" | \onOff~dataType("W") | \seconds~dataType("W") then signal badLinger
+        if onOff < 0 | seconds < 0 then signal badLinger
+        select
+          when onOff = 0 then self~linger = .nil
+          when seconds = 0 then
+            raise syntax 88.900 array("Socket~option: SO_LINGER with 0 seconds would drop the connection at close; that is the abort method")
+          otherwise self~linger = seconds
+        end
+      end
+      if linger == .nil then return "0 0"
+      return "1" linger
+    end
+    when "TCP_KEEPIDLE" then if set then do
+      self~keepAliveIdle = value
+      return value + 0
+    end
+    when "TCP_KEEPINTVL" then if set then do
+      self~keepAliveInterval = value
+      return value + 0
+    end
+    when "TCP_KEEPCNT" then if set then do
+      self~keepAliveCount = value
+      return value + 0
+    end
+    otherwise nop
+  end
+  return .nil
+badLinger:
+  raise syntax 88.900 array("Socket~option: the value of SO_LINGER must be two whole numbers, on or off (1 or 0) and the seconds; found" value)
+
+-- The attribute an option's name is (read on a closed socket, the name
+-- answers as the attribute); "" for the others.
+::method optionAttribute private unguarded
+  use arg name
+  select case name
+    when "SO_KEEPALIVE" then return "keepAlive"
+    when "TCP_NODELAY" then return "noDelay"
+    when "SO_RCVBUF" then return "receiveBufferSize"
+    when "SO_SNDBUF" then return "sendBufferSize"
+    when "TCP_KEEPIDLE" then return "keepAliveIdle"
+    when "TCP_KEEPINTVL" then return "keepAliveInterval"
+    when "TCP_KEEPCNT" then return "keepAliveCount"
+    otherwise return ""
+  end
+
+::method optionWhere private unguarded
+  expose peerHost peerPort
+  return "(" || peerHost || ", port" peerPort")"
+
 -- An option could not be set: SYNTAX 48.900 (the stream's state is not
 -- touched: the connection is as good as it was).
 ::method optionFailed private unguarded
@@ -1022,6 +1244,140 @@ halted:
 
 
 /*============================================================================*/
+/* OptionsByName: the system's socket options, for Socket, ServerSocket and   */
+/* UDPSocket                                                                  */
+/*============================================================================*/
+
+/* The options a program needs are attributes (noDelay, keepAlive, linger,
+   receiveBufferSize, broadcast...). option reaches the others, and those
+   too, by the names the systems give them: .Socket~options lists the
+   names this system has.
+
+   s~option("SO_DONTROUTE", 1)
+   say s~option("SO_RCVLOWAT")
+
+   An option that is on or off takes and returns 1 or 0, the others whole
+   numbers; SO_TYPE returns STREAM, DGRAM or RAW; SO_LINGER is two numbers,
+   "1 5" or "0 0", and is the linger attribute; SO_RCVTIMEO and SO_SNDTIMEO
+   are the timeout attributes in milliseconds (0: none), and cannot be set
+   here. A name that is not in the list, a value of the wrong kind, and
+   setting what can only be read are SYNTAX 88.900; what the system
+   refuses, and a closed socket, SYNTAX 48.900 with the system's name for
+   the error (ENOPROTOOPT, EINVAL, EACCES...).
+
+   A class that inherits this has the methods nOption (the native one:
+   it needs the class's own socket), optionOfMine(name, set, value), which
+   answers the names that are its own attributes (.nil for the others),
+   optionAttribute(name), the attribute a name is ("" for the others), and
+   optionWho and optionWhere, for the messages of the errors.              */
+
+::class OptionsByName mixinclass Object
+
+/** options: a StringTable of every name with its value for this socket,
+    .nil where this system or this socket has no such option; the indexes
+    are those of .Socket~options, the same on every system (SO_ERROR is
+    .nil: reading it clears it, so it is read by name only). On a closed
+    socket, a name that is an attribute is what the attribute is then, and
+    the others .nil. As annotation and annotations: option is one, by its
+    name; options is all. */
+::method options unguarded
+  closed = self~nOption("SO_TYPE", 0, 0)[1] \== "OK"
+  all = .StringTable~new
+  do n over .Socket~options~allIndexes
+    all[n] = .nil
+    if n == "SO_ERROR" then iterate
+    v = self~optionOfMine(n, .false, .nil)
+    if v == .nil then do
+      r = self~nOption(n, 0, 0)
+      if r[1] == "OK" then v = r[2]
+      else if closed then v = self~optionOfClosed(n)
+    end
+    all[n] = v
+  end
+  return all
+
+/** option(name [, value]): the value of an option of the system's; with a
+    value, sets it first. Read on a closed socket, a name that is an
+    attribute is what the attribute is then; the others, 48.900. */
+::method option unguarded
+  use strict arg name, value = .nil
+  set = arg(2, "E")
+  who = self~optionWho
+  if \name~isA(.String) then
+    raise syntax 88.900 array(who"~option: the option's name must be a string; found" name)
+  name = name~upper
+  mine = self~optionOfMine(name, set, value)
+  if mine \== .nil then return mine
+  if set then do
+    if \value~isA(.String) then signal badValue
+    if \value~dataType("W") then signal badValue
+    r = self~nOption(name, 1, value + 0)
+  end
+  else r = self~nOption(name, 0, 0)
+  select case r[1]
+    when "OK" then return r[2]
+    when "UNKNOWN" then
+      raise syntax 88.900 array(who"~option: the option's name must be an index of .Socket~options; found" name)
+    when "READONLY" then
+      raise syntax 88.900 array(who"~option:" name "cannot be set")
+    when "BOOLEAN" then
+      raise syntax 88.900 array(who"~option: the value of" name "must be 1 or 0; found" value)
+    otherwise
+      -- a closed socket: a name that is an attribute reads as the attribute does
+      if \set, r[1] \== "MISSING", self~optionAttribute(name) \== "" then
+        if self~nOption("SO_TYPE", 0, 0)[1] \== "OK" then return self~optionOfClosed(name)
+      self~optionRefused(name, r)
+  end
+badValue:
+  raise syntax 88.900 array(who"~option: the value of" name "must be a whole number; found" value)
+
+-- 48.900: the system refuses the option, or has none of that name
+-- ("MISSING": the same condition, so that a program has one to catch).
+::method optionRefused private unguarded
+  use arg name, r
+  if r[1] == "MISSING" then
+    raise syntax 48.900 array(errorPrefix(self) name || ": not supported on this system" self~optionWhere, "ENOPROTOOPT", r[2], "", "SOCKET")
+  raise syntax 48.900 array(errorPrefix(self) name || ":" r[2] self~optionWhere, r[3], r[4], r[5], r[6])
+
+-- A closed socket's option whose name is an attribute (optionAttribute):
+-- what the attribute answers then, .true and .false as 1 and 0; .nil for
+-- the other names.
+::method optionOfClosed private unguarded
+  use arg name
+  attribute = self~optionAttribute(name)
+  if attribute == "" then return .nil
+  value = self~sendWith(attribute, .array~new)      -- not send: a UDPSocket has its own
+  if value == .true then return 1
+  if value == .false then return 0
+  return value
+
+-- SO_RCVTIMEO, SO_SNDTIMEO: a timeout attribute's seconds, as milliseconds.
+::routine optionMilliseconds
+  use arg who, name, set, seconds, attribute
+  if set then do
+    if attribute == "" then raise syntax 88.900 array(who"~option:" name "cannot be set")
+    raise syntax 88.900 array(who"~option:" name "cannot be set; the" attribute "attribute is the way")
+  end
+  if seconds == .nil then return 0
+  return format(seconds * 1000, , 0) + 0
+
+-- SO_REUSEADDR, SO_REUSEPORT: read only, and in our terms, the same on
+-- every system: whether this socket shares its address (a ServerSocket's
+-- port can be taken again at once; a MulticastSocket shares its port), not
+-- which option of the system was used for that.
+::routine optionReuse
+  use arg who, name, set, shares
+  if set then raise syntax 88.900 array(who"~option:" name "cannot be set")
+  return shares
+
+-- SO_LINGER where there is no connection to close.
+::routine optionNoLinger
+  use arg who, set
+  if set then raise syntax 88.900 array(who"~option: SO_LINGER cannot be set; it is an option of a Socket")
+  return "0 0"
+
+
+/*============================================================================*/
 /* TLSSocket: a Socket over TLS                                               */
 /*============================================================================*/
 
@@ -1049,6 +1405,8 @@ halted:
   use strict arg host, port, options = .nil, connectTimeout = .nil
   if options \== .nil, \options~isA(.TLSOptions) then
     raise syntax 88.900 array("TLSSocket~new: options must be a TLSOptions; found" options)
+  if host~isA(.Collection) then
+    raise syntax 88.900 array("TLSSocket~new: the host must be the name the server's certificate has; for a collection of addresses, Socket~new and then startTLS with that name")
   timeout = checkTimeout(connectTimeout, "TLSSocket~new", "connectTimeout")
   started = .DateTime~new
   self~init:super(host, port, timeout)
@@ -1135,7 +1493,7 @@ halted:
 /* ServerSocket: a listening TCP socket                                       */
 /*============================================================================*/
 
-::class ServerSocket public
+::class ServerSocket public inherit OptionsByName
 
 ::method nListen private external "LIBRARY oosockets server_listen"
 ::method nAccept private external "LIBRARY oosockets server_accept"
@@ -1143,6 +1501,9 @@ halted:
 ::method nFree   private external "LIBRARY oosockets sock_free"
 ::method nAddress private unguarded external "LIBRARY oosockets sock_address"
 ::method nBufferSize private unguarded external "LIBRARY oosockets sock_buffer_size"
+::method nOption    private unguarded external "LIBRARY oosockets sock_option"
+::method optionWho  private unguarded
+  return "ServerSocket"
 
 /** new(port [, address [, backlog]]): listens. port 0 asks the system for
     a free one (see localPort). Without an address, on every address,
@@ -1255,6 +1616,39 @@ halted:
   use strict arg value
   self~bufferSize("S", checkBufferSize(value, "ServerSocket~sendBufferSize="))
 
+-- option's names that are this class's attributes (OptionsByName). The
+-- sizes go through the attributes, which see to the sockets accepted.
+::method optionOfMine private unguarded
+  expose acceptTimeout
+  use arg name, set, value
+  select case name
+    when "SO_RCVTIMEO" then return optionMilliseconds("ServerSocket", name, set, acceptTimeout, "acceptTimeout")
+    when "SO_SNDTIMEO" then return optionMilliseconds("ServerSocket", name, set, .nil, "")
+    when "SO_REUSEADDR" then return optionReuse("ServerSocket", name, set, 1)
+    when "SO_REUSEPORT" then return optionReuse("ServerSocket", name, set, 0)
+    when "SO_LINGER" then return optionNoLinger("ServerSocket", set)
+    when "SO_RCVBUF" then if set then do
+      self~receiveBufferSize = value
+      return self~receiveBufferSize
+    end
+    when "SO_SNDBUF" then if set then do
+      self~sendBufferSize = value
+      return self~sendBufferSize
+    end
+    otherwise nop
+  end
+  return .nil
+
+::method optionAttribute private unguarded
+  use arg name
+  if name == "SO_RCVBUF" then return "receiveBufferSize"
+  if name == "SO_SNDBUF" then return "sendBufferSize"
+  return ""
+
+::method optionWhere private unguarded
+  expose port
+  return "(port" port")"
+
 ::method bufferSize private unguarded
   expose port closed
   use arg which, bytes
@@ -1319,14 +1713,18 @@ halted:
    Every error is a SYNTAX condition, 48.900:
      "Socket error: message too long (localhost, port 5000)".          */
 
-::class UDPSocket public
+::class UDPSocket public inherit OptionsByName
 
 ::method nOpen      private external "LIBRARY oosockets udp_open"
 ::method nConnect   private external "LIBRARY oosockets udp_connect"
 ::method nSend      private unguarded external "LIBRARY oosockets udp_send"
 ::method nReceive   private unguarded external "LIBRARY oosockets udp_receive"
 ::method nBroadcast private unguarded external "LIBRARY oosockets udp_broadcast"
+::method nAvailable private unguarded external "LIBRARY oosockets udp_available"
 ::method nBufferSize private unguarded external "LIBRARY oosockets sock_buffer_size"
+::method nOption    private unguarded external "LIBRARY oosockets sock_option"
+::method optionWho  private unguarded
+  return "UDPSocket"
 ::method nClose     private unguarded external "LIBRARY oosockets sock_close"
 ::method nFree      private external "LIBRARY oosockets sock_free"
 ::method nAddress   private unguarded external "LIBRARY oosockets sock_address"
@@ -1431,6 +1829,11 @@ halted:
   use strict arg value
   receiveTimeout = checkTimeout(value, "UDPSocket~receiveTimeout=", "value")
 
+/** available: the size in bytes of the next datagram that waits, 0 if
+    none does (an empty datagram is 0 too). Never waits. */
+::method available unguarded
+  return self~nAvailable[2]
+
 /** .true when datagrams may be sent to broadcast addresses
     (255.255.255.255, or a network's own); .false, the default. */
 ::attribute broadcast get unguarded
@@ -1518,6 +1921,39 @@ halted:
   if closed then
     raise syntax 48.900 array("Socket error: the UDP socket is closed (port" port")", "EBADF", 0, "", "SOCKET")
 
+-- option's names that are this class's attributes (OptionsByName).
+::method optionOfMine private unguarded
+  expose receiveTimeout
+  use arg name, set, value
+  select case name
+    when "SO_RCVTIMEO" then return optionMilliseconds("UDPSocket", name, set, receiveTimeout, "receiveTimeout")
+    when "SO_SNDTIMEO" then return optionMilliseconds("UDPSocket", name, set, .nil, "")
+    when "SO_REUSEADDR", "SO_REUSEPORT" then return optionReuse(self~optionWho, name, set, self~isA(.MulticastSocket) + 0)
+    when "SO_LINGER" then return optionNoLinger("UDPSocket", set)
+    when "SO_RCVBUF" then if set then do      -- a MulticastSocket's two sockets
+      self~receiveBufferSize = value
+      return self~receiveBufferSize
+    end
+    when "SO_SNDBUF" then if set then do
+      self~sendBufferSize = value
+      return self~sendBufferSize
+    end
+    otherwise nop
+  end
+  return .nil
+
+::method optionAttribute private unguarded
+  use arg name
+  if name == "SO_RCVBUF" then return "receiveBufferSize"
+  if name == "SO_SNDBUF" then return "sendBufferSize"
+  if name == "SO_BROADCAST" then return "broadcast"
+  return ""
+
+::method optionWhere private unguarded
+  expose port peer
+  if peer \== .nil then return "(" || peer[1] || ", port" peer[2]")"
+  return "(port" port")"
+
 -- .true when other sockets may take the same port (MulticastSocket).
 ::method sharesPort private unguarded
   return .false
@@ -1557,7 +1993,7 @@ halted:
 ::class MulticastSocket public subclass UDPSocket
 
 ::method nGroup  private unguarded external "LIBRARY oosockets mcast_group"
-::method nOption private unguarded external "LIBRARY oosockets mcast_option"
+::method nGroupOption private unguarded external "LIBRARY oosockets mcast_option"
 
 ::method init
   expose timeToLive loopback networkInterface
@@ -1588,7 +2024,7 @@ halted:
     raise syntax 88.900 array("MulticastSocket~timeToLive=: the value must be a whole number; found" value)
   if value < 0 | value > 255 then
     raise syntax 88.900 array("MulticastSocket~timeToLive=: the value must be between 0 and 255; found" value)
-  self~option("TTL", value + 0)
+  self~groupOption("TTL", value + 0)
   timeToLive = value + 0
 
 /** .true, the default: a datagram this socket sends to a group reaches the
@@ -1601,7 +2037,7 @@ halted:
   use strict arg value
   if value \== .true & value \== .false then
     raise syntax 88.900 array("MulticastSocket~loopback=: the value must be .true or .false; found" value)
-  self~option("LOOP", value + 0)            -- 1 or 0
+  self~groupOption("LOOP", value + 0)            -- 1 or 0
   loopback = value
 
 /** The interface datagrams to a group leave from (its name, its index or
@@ -1611,7 +2047,7 @@ halted:
   expose networkInterface
   use strict arg value
   value = value~string
-  self~option("IF", value)
+  self~groupOption("IF", value)
   networkInterface = value
 
 ::method string unguarded
@@ -1629,10 +2065,10 @@ halted:
   r = self~nGroup(group, interface, join)
   if r[1] \== "OK" then self~raiseError(r, group, self~localPort)
 
-::method option private unguarded
+::method groupOption private unguarded
   use arg name, value
   self~checkOpen
-  r = self~nOption(name, value)
+  r = self~nGroupOption(name, value)
   if r[1] \== "OK" then self~raiseError(r, "", "")
 
 
