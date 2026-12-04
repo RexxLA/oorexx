@@ -788,6 +788,34 @@
 #define Error_Expression_result_throw_msg                            868
 #define Error_Conversion_throw_msg                                   869
 #define Error_Execution_error_condition_throw_msg                    870
+#define Error_System_service_locale_info_msg                         871
+#define Error_Incorrect_method_condition_name_msg                    872
+#define Error_Incorrect_method_throw_rc_missing_msg                  873
+#define Error_Incorrect_method_throw_rc_extra_msg                    874
+#define Error_Incorrect_method_throw_description_msg                 875
+#define Error_Incorrect_method_condition_object_entry_msg            876
+#define Error_Incorrect_method_raise_condition_syntax_msg            877
+#define Error_Execution_command_context_msg                          878
+#define Error_Execution_command_not_redirected_msg                   879
+#define Error_Execution_no_command_environment_msg                   880
+#define Error_Execution_command_condition_raised_msg                 881
+#define Error_Incorrect_method_variable_name_msg                     882
+#define Error_Incorrect_method_error_number_msg                      883
+#define Error_Invalid_argument_invalid_item_msg                      884
+#define Error_Invalid_argument_item_range_msg                        885
+#define Error_Execution_not_found_looked_for_msg                     886
+#define Error_Execution_component_not_installed_msg                  887
+#define Error_Incorrect_call_combination_msg                         888
+#define Error_Incorrect_call_mask_msg                                889
+#define Error_Incorrect_call_drive_msg                               890
+#define Error_System_service_socket_msg                              891
+#define Error_System_service_tls_msg                                 892
+#define Error_Invalid_argument_read_only_msg                         893
+#define Error_Invalid_argument_set_instead_msg                       894
+#define Error_Invalid_argument_use_instead_msg                       895
+#define Error_Invalid_argument_options_directive_msg                 896
+#define Error_Invalid_argument_must_not_contain_msg                  897
+#define Error_Invalid_argument_data_msg                              898
 
 
 #endif

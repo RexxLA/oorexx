@@ -3707,6 +3707,33 @@ Say Enter A, B, or C
         <SymbolicName>Error_Incorrect_call_range_limits</SymbolicName>
         <Text><Sub position="1" name="function_name"/> argument <Sub position="2" name="argument_number"/> must be in the range <Sub position="3" name="minimum"/> to <Sub position="4" name="maximum"/>; found <q><Sub position="5" name="value"/></q>.</Text>
       </SubMessage>
+      <SubMessage>
+        <Code>40</Code>
+        <Subcode>928</Subcode>
+        <MessageNumber>888</MessageNumber>
+        <Component>Rexx</Component>
+        <Severity>Warning</Severity>
+        <SymbolicName>Error_Incorrect_call_combination</SymbolicName>
+        <Text><Sub position="1" name="function_name"/> argument <Sub position="2" name="argument_number"/> must be a combination of <Sub position="3" name="options"/>; found <q><Sub position="4" name="value"/></q>.</Text>
+      </SubMessage>
+      <SubMessage>
+        <Code>40</Code>
+        <Subcode>929</Subcode>
+        <MessageNumber>889</MessageNumber>
+        <Component>Rexx</Component>
+        <Severity>Warning</Severity>
+        <SymbolicName>Error_Incorrect_call_mask</SymbolicName>
+        <Text><Sub position="1" name="function_name"/> argument <Sub position="2" name="argument_number"/> must be at most <Sub position="3" name="length"/> characters long, each one of <Sub position="4" name="characters"/>; found <q><Sub position="5" name="value"/></q>.</Text>
+      </SubMessage>
+      <SubMessage>
+        <Code>40</Code>
+        <Subcode>930</Subcode>
+        <MessageNumber>890</MessageNumber>
+        <Component>Rexx</Component>
+        <Severity>Warning</Severity>
+        <SymbolicName>Error_Incorrect_call_drive</SymbolicName>
+        <Text><Sub position="1" name="function_name"/> argument <Sub position="2" name="argument_number"/> must be a drive specification (a letter, optionally followed by a colon); found <q><Sub position="3" name="value"/></q>.</Text>
+      </SubMessage>
     </Subcodes>
   </Message>
   <Message>
@@ -4122,6 +4149,24 @@ Say Enter A, B, or C
       </SubMessage>
       <SubMessage>
         <Code>48</Code>
+        <Subcode>003</Subcode>
+        <MessageNumber>891</MessageNumber>
+        <Component>Rexx</Component>
+        <Severity>Warning</Severity>
+        <SymbolicName>Error_System_service_socket</SymbolicName>
+        <Text>Socket error: <Sub position="1" name="description"/>.</Text>
+      </SubMessage>
+      <SubMessage>
+        <Code>48</Code>
+        <Subcode>004</Subcode>
+        <MessageNumber>892</MessageNumber>
+        <Component>Rexx</Component>
+        <Severity>Warning</Severity>
+        <SymbolicName>Error_System_service_tls</SymbolicName>
+        <Text>TLS error: <Sub position="1" name="description"/>.</Text>
+      </SubMessage>
+      <SubMessage>
+        <Code>48</Code>
         <Subcode>900</Subcode>
         <MessageNumber>640</MessageNumber>
         <Component>Rexx</Component>
@@ -4489,6 +4534,78 @@ Say Enter A, B, or C
           <SymbolicName>Error_Invalid_argument_bad_date</SymbolicName>
           <Text>Unable to parse date <q><Sub position="1" name="date"/></q> with template <q><Sub position="2" name="template"/></q>.</Text>
         </SubMessage>
+        <SubMessage>
+          <Code>88</Code>
+          <Subcode>934</Subcode>
+          <MessageNumber>884</MessageNumber>
+          <Component>Rexx</Component>
+          <Severity>Warning</Severity>
+          <SymbolicName>Error_Invalid_argument_invalid_item</SymbolicName>
+          <Text>Invalid <Sub position="1" name="item"/> <q><Sub position="2" name="value"/></q>.</Text>
+        </SubMessage>
+        <SubMessage>
+          <Code>88</Code>
+          <Subcode>935</Subcode>
+          <MessageNumber>885</MessageNumber>
+          <Component>Rexx</Component>
+          <Severity>Warning</Severity>
+          <SymbolicName>Error_Invalid_argument_item_range</SymbolicName>
+          <Text><Sub position="1" name="item"/> must be a whole number in the range <Sub position="2" name="min"/> to <Sub position="3" name="max"/>; found <q><Sub position="4" name="value"/></q>.</Text>
+        </SubMessage>
+      <SubMessage>
+        <Code>88</Code>
+        <Subcode>936</Subcode>
+        <MessageNumber>893</MessageNumber>
+        <Component>Rexx</Component>
+        <Severity>Warning</Severity>
+        <SymbolicName>Error_Invalid_argument_read_only</SymbolicName>
+        <Text><Sub position="1" name="item"/> cannot be set.</Text>
+      </SubMessage>
+      <SubMessage>
+        <Code>88</Code>
+        <Subcode>937</Subcode>
+        <MessageNumber>894</MessageNumber>
+        <Component>Rexx</Component>
+        <Severity>Warning</Severity>
+        <SymbolicName>Error_Invalid_argument_set_instead</SymbolicName>
+        <Text><Sub position="1" name="item"/> cannot be set; use <Sub position="2" name="alternative"/>.</Text>
+      </SubMessage>
+      <SubMessage>
+        <Code>88</Code>
+        <Subcode>938</Subcode>
+        <MessageNumber>895</MessageNumber>
+        <Component>Rexx</Component>
+        <Severity>Warning</Severity>
+        <SymbolicName>Error_Invalid_argument_use_instead</SymbolicName>
+        <Text><Sub position="1" name="item"/> cannot be used with <Sub position="2" name="target"/>; use <Sub position="3" name="alternative"/>.</Text>
+      </SubMessage>
+      <SubMessage>
+        <Code>88</Code>
+        <Subcode>939</Subcode>
+        <MessageNumber>896</MessageNumber>
+        <Component>Rexx</Component>
+        <Severity>Warning</Severity>
+        <SymbolicName>Error_Invalid_argument_options_directive</SymbolicName>
+        <Text>Argument <Sub position="1" name="argument"/> must be an ::OPTIONS directive; found <q><Sub position="2" name="value"/></q>.</Text>
+      </SubMessage>
+      <SubMessage>
+        <Code>88</Code>
+        <Subcode>940</Subcode>
+        <MessageNumber>897</MessageNumber>
+        <Component>Rexx</Component>
+        <Severity>Warning</Severity>
+        <SymbolicName>Error_Invalid_argument_must_not_contain</SymbolicName>
+        <Text>Argument <Sub position="1" name="argument"/> must not contain <Sub position="2" name="characters"/>; found <Sub position="3" name="value"/>.</Text>
+      </SubMessage>
+      <SubMessage>
+        <Code>88</Code>
+        <Subcode>941</Subcode>
+        <MessageNumber>898</MessageNumber>
+        <Component>Rexx</Component>
+        <Severity>Warning</Severity>
+        <SymbolicName>Error_Invalid_argument_data</SymbolicName>
+        <Text>Invalid <Sub position="1" name="format"/> data: <Sub position="2" name="description"/>.</Text>
+      </SubMessage>
     </Subcodes>
   </Message>
   <Message>
@@ -5388,6 +5505,78 @@ Say Enter A, B, or C
         <SymbolicName>Error_Incorrect_method_request_type</SymbolicName>
         <Text>Method argument <Sub position="1" name="argument"/> could not be converted to type <Sub position="2" name="type"/>; found <q><Sub position="3" name="value"/></q>.</Text>
       </SubMessage>
+      <SubMessage>
+        <Code>93</Code>
+        <Subcode>979</Subcode>
+        <MessageNumber>872</MessageNumber>
+        <Component>Rexx</Component>
+        <Severity>Warning</Severity>
+        <SymbolicName>Error_Incorrect_method_condition_name</SymbolicName>
+        <Text>Condition name must be one of ERROR, FAILURE, HALT, LOSTDIGITS, NOMETHOD, NOSTRING, NOTREADY, NOVALUE, SYNTAX, or USER followed by a condition name; found <q><Sub position="1" name="name"/></q>.</Text>
+      </SubMessage>
+      <SubMessage>
+        <Code>93</Code>
+        <Subcode>980</Subcode>
+        <MessageNumber>873</MessageNumber>
+        <Component>Rexx</Component>
+        <Severity>Warning</Severity>
+        <SymbolicName>Error_Incorrect_method_throw_rc_missing</SymbolicName>
+        <Text>Throw requires an RC for the <Sub position="1" name="condition"/> condition.</Text>
+      </SubMessage>
+      <SubMessage>
+        <Code>93</Code>
+        <Subcode>981</Subcode>
+        <MessageNumber>874</MessageNumber>
+        <Component>Rexx</Component>
+        <Severity>Warning</Severity>
+        <SymbolicName>Error_Incorrect_method_throw_rc_extra</SymbolicName>
+        <Text>Throw does not accept an RC for the <Sub position="1" name="condition"/> condition.</Text>
+      </SubMessage>
+      <SubMessage>
+        <Code>93</Code>
+        <Subcode>982</Subcode>
+        <MessageNumber>875</MessageNumber>
+        <Component>Rexx</Component>
+        <Severity>Warning</Severity>
+        <SymbolicName>Error_Incorrect_method_throw_description</SymbolicName>
+        <Text>Throw description must be a string; found <q><Sub position="1" name="value"/></q>.</Text>
+      </SubMessage>
+      <SubMessage>
+        <Code>93</Code>
+        <Subcode>983</Subcode>
+        <MessageNumber>876</MessageNumber>
+        <Component>Rexx</Component>
+        <Severity>Warning</Severity>
+        <SymbolicName>Error_Incorrect_method_condition_object_entry</SymbolicName>
+        <Text>Condition object entry <Sub position="1" name="entry"/> must be <Sub position="2" name="requirement"/>.</Text>
+      </SubMessage>
+      <SubMessage>
+        <Code>93</Code>
+        <Subcode>984</Subcode>
+        <MessageNumber>877</MessageNumber>
+        <Component>Rexx</Component>
+        <Severity>Warning</Severity>
+        <SymbolicName>Error_Incorrect_method_raise_condition_syntax</SymbolicName>
+        <Text>RaiseCondition cannot raise a SYNTAX condition; use RaiseException or RaiseConditionObject.</Text>
+      </SubMessage>
+      <SubMessage>
+        <Code>93</Code>
+        <Subcode>985</Subcode>
+        <MessageNumber>882</MessageNumber>
+        <Component>Rexx</Component>
+        <Severity>Warning</Severity>
+        <SymbolicName>Error_Incorrect_method_variable_name</SymbolicName>
+        <Text>Incorrect variable name; found <q><Sub position="1" name="name"/></q>.</Text>
+      </SubMessage>
+      <SubMessage>
+        <Code>93</Code>
+        <Subcode>986</Subcode>
+        <MessageNumber>883</MessageNumber>
+        <Component>Rexx</Component>
+        <Severity>Warning</Severity>
+        <SymbolicName>Error_Incorrect_method_error_number</SymbolicName>
+        <Text>Method argument <Sub position="1" name="argument"/> must be an error number nn.nnn; found <q><Sub position="2" name="value"/></q>.</Text>
+      </SubMessage>
     </Subcodes>
   </Message>
   <Message>
@@ -5825,6 +6014,60 @@ Say Enter A, B, or C
         <Severity>Warning</Severity>
         <SymbolicName>Error_Execution_finally_exit</SymbolicName>
         <Text><Sub position="1" name="instruction"/> must not leave the FINALLY clause on line <Sub position="2" name="line_number"/>.</Text>
+      </SubMessage>
+      <SubMessage>
+        <Code>98</Code>
+        <Subcode>954</Subcode>
+        <MessageNumber>878</MessageNumber>
+        <Component>Rexx</Component>
+        <Severity>Warning</Severity>
+        <SymbolicName>Error_Execution_command_context</SymbolicName>
+        <Text>CommandContext cannot be used <Sub position="1" name="reason"/>.</Text>
+      </SubMessage>
+      <SubMessage>
+        <Code>98</Code>
+        <Subcode>955</Subcode>
+        <MessageNumber>879</MessageNumber>
+        <Component>Rexx</Component>
+        <Severity>Warning</Severity>
+        <SymbolicName>Error_Execution_command_not_redirected</SymbolicName>
+        <Text>Command was not issued WITH <Sub position="1" name="keyword"/>; check isRedirected(<q><Sub position="2" name="argument"/></q>) first.</Text>
+      </SubMessage>
+      <SubMessage>
+        <Code>98</Code>
+        <Subcode>956</Subcode>
+        <MessageNumber>880</MessageNumber>
+        <Component>Rexx</Component>
+        <Severity>Warning</Severity>
+        <SymbolicName>Error_Execution_no_command_environment</SymbolicName>
+        <Text>No command environment named <q><Sub position="1" name="name"/></q> is registered.</Text>
+      </SubMessage>
+      <SubMessage>
+        <Code>98</Code>
+        <Subcode>957</Subcode>
+        <MessageNumber>881</MessageNumber>
+        <Component>Rexx</Component>
+        <Severity>Warning</Severity>
+        <SymbolicName>Error_Execution_command_condition_raised</SymbolicName>
+        <Text>A condition was already raised for this command.</Text>
+      </SubMessage>
+      <SubMessage>
+        <Code>98</Code>
+        <Subcode>958</Subcode>
+        <MessageNumber>886</MessageNumber>
+        <Component>Rexx</Component>
+        <Severity>Warning</Severity>
+        <SymbolicName>Error_Execution_not_found_looked_for</SymbolicName>
+        <Text><Sub position="1" name="item"/> <q><Sub position="2" name="name"/></q> not found; looked for <Sub position="3" name="places"/>.</Text>
+      </SubMessage>
+      <SubMessage>
+        <Code>98</Code>
+        <Subcode>959</Subcode>
+        <MessageNumber>887</MessageNumber>
+        <Component>Rexx</Component>
+        <Severity>Warning</Severity>
+        <SymbolicName>Error_Execution_component_not_installed</SymbolicName>
+        <Text><Sub position="1" name="feature"/> needs <Sub position="2" name="component"/>, which is not installed.</Text>
       </SubMessage>
       <SubMessage>
         <Code>98</Code>

@@ -2632,6 +2632,27 @@ Say Enter A, B, or C
 <emphasis role="italic">function_name</emphasis> argument <emphasis role="italic">argument_number</emphasis> must be in the range <emphasis role="italic">minimum</emphasis> to <emphasis role="italic">maximum</emphasis>; found "<emphasis role="italic">value</emphasis>".</para>
 </listitem>
 </varlistentry>
+<varlistentry>
+<term>928</term>
+<listitem>
+<para>
+<emphasis role="italic">function_name</emphasis> argument <emphasis role="italic">argument_number</emphasis> must be a combination of <emphasis role="italic">options</emphasis>; found "<emphasis role="italic">value</emphasis>".</para>
+</listitem>
+</varlistentry>
+<varlistentry>
+<term>929</term>
+<listitem>
+<para>
+<emphasis role="italic">function_name</emphasis> argument <emphasis role="italic">argument_number</emphasis> must be at most <emphasis role="italic">length</emphasis> characters long, each one of <emphasis role="italic">characters</emphasis>; found "<emphasis role="italic">value</emphasis>".</para>
+</listitem>
+</varlistentry>
+<varlistentry>
+<term>930</term>
+<listitem>
+<para>
+<emphasis role="italic">function_name</emphasis> argument <emphasis role="italic">argument_number</emphasis> must be a drive specification (a letter, optionally followed by a colon); found "<emphasis role="italic">value</emphasis>".</para>
+</listitem>
+</varlistentry>
 </variablelist>
 </section>
 <section id="ERR41">
@@ -2936,6 +2957,24 @@ Say Enter A, B, or C
 </listitem>
 </varlistentry>
 <varlistentry>
+<term>002</term>
+<listitem>
+<para>Failure in system service: Could not fetch locale information from operating system.</para>
+</listitem>
+</varlistentry>
+<varlistentry>
+<term>003</term>
+<listitem>
+<para>Socket error: <emphasis role="italic">description</emphasis>.</para>
+</listitem>
+</varlistentry>
+<varlistentry>
+<term>004</term>
+<listitem>
+<para>TLS error: <emphasis role="italic">description</emphasis>.</para>
+</listitem>
+</varlistentry>
+<varlistentry>
 <term>900</term>
 <listitem>
 <para>
@@ -3186,6 +3225,58 @@ Say Enter A, B, or C
 <term>933</term>
 <listitem>
 <para>Unable to parse date "<emphasis role="italic">date</emphasis>" with template "<emphasis role="italic">template</emphasis>".</para>
+</listitem>
+</varlistentry>
+<varlistentry>
+<term>934</term>
+<listitem>
+<para>Invalid <emphasis role="italic">item</emphasis> "<emphasis role="italic">value</emphasis>".</para>
+</listitem>
+</varlistentry>
+<varlistentry>
+<term>935</term>
+<listitem>
+<para>
+<emphasis role="italic">item</emphasis> must be a whole number in the range <emphasis role="italic">min</emphasis> to <emphasis role="italic">max</emphasis>; found "<emphasis role="italic">value</emphasis>".</para>
+</listitem>
+</varlistentry>
+<varlistentry>
+<term>936</term>
+<listitem>
+<para>
+<emphasis role="italic">item</emphasis> cannot be set.</para>
+</listitem>
+</varlistentry>
+<varlistentry>
+<term>937</term>
+<listitem>
+<para>
+<emphasis role="italic">item</emphasis> cannot be set; use <emphasis role="italic">alternative</emphasis>.</para>
+</listitem>
+</varlistentry>
+<varlistentry>
+<term>938</term>
+<listitem>
+<para>
+<emphasis role="italic">item</emphasis> cannot be used with <emphasis role="italic">target</emphasis>; use <emphasis role="italic">alternative</emphasis>.</para>
+</listitem>
+</varlistentry>
+<varlistentry>
+<term>939</term>
+<listitem>
+<para>Argument <emphasis role="italic">argument</emphasis> must be an ::OPTIONS directive; found "<emphasis role="italic">value</emphasis>".</para>
+</listitem>
+</varlistentry>
+<varlistentry>
+<term>940</term>
+<listitem>
+<para>Argument <emphasis role="italic">argument</emphasis> must not contain <emphasis role="italic">characters</emphasis>; found <emphasis role="italic">value</emphasis>.</para>
+</listitem>
+</varlistentry>
+<varlistentry>
+<term>941</term>
+<listitem>
+<para>Invalid <emphasis role="italic">format</emphasis> data: <emphasis role="italic">description</emphasis>.</para>
 </listitem>
 </varlistentry>
 </variablelist>
@@ -3798,6 +3889,54 @@ Say Enter A, B, or C
 <para>Method argument <emphasis role="italic">argument</emphasis> could not be converted to type <emphasis role="italic">type</emphasis>; found "<emphasis role="italic">value</emphasis>".</para>
 </listitem>
 </varlistentry>
+<varlistentry>
+<term>979</term>
+<listitem>
+<para>Condition name must be one of ERROR, FAILURE, HALT, LOSTDIGITS, NOMETHOD, NOSTRING, NOTREADY, NOVALUE, SYNTAX, or USER followed by a condition name; found "<emphasis role="italic">name</emphasis>".</para>
+</listitem>
+</varlistentry>
+<varlistentry>
+<term>980</term>
+<listitem>
+<para>Throw requires an RC for the <emphasis role="italic">condition</emphasis> condition.</para>
+</listitem>
+</varlistentry>
+<varlistentry>
+<term>981</term>
+<listitem>
+<para>Throw does not accept an RC for the <emphasis role="italic">condition</emphasis> condition.</para>
+</listitem>
+</varlistentry>
+<varlistentry>
+<term>982</term>
+<listitem>
+<para>Throw description must be a string; found "<emphasis role="italic">value</emphasis>".</para>
+</listitem>
+</varlistentry>
+<varlistentry>
+<term>983</term>
+<listitem>
+<para>Condition object entry <emphasis role="italic">entry</emphasis> must be <emphasis role="italic">requirement</emphasis>.</para>
+</listitem>
+</varlistentry>
+<varlistentry>
+<term>984</term>
+<listitem>
+<para>RaiseCondition cannot raise a SYNTAX condition; use RaiseException or RaiseConditionObject.</para>
+</listitem>
+</varlistentry>
+<varlistentry>
+<term>985</term>
+<listitem>
+<para>Incorrect variable name; found "<emphasis role="italic">name</emphasis>".</para>
+</listitem>
+</varlistentry>
+<varlistentry>
+<term>986</term>
+<listitem>
+<para>Method argument <emphasis role="italic">argument</emphasis> must be an error number nn.nnn; found "<emphasis role="italic">value</emphasis>".</para>
+</listitem>
+</varlistentry>
 </variablelist>
 </section>
 <section id="ERR97">
@@ -4095,6 +4234,44 @@ Say Enter A, B, or C
 <listitem>
 <para>
 <emphasis role="italic">instruction</emphasis> must not leave the FINALLY clause on line <emphasis role="italic">line_number</emphasis>.</para>
+</listitem>
+</varlistentry>
+<varlistentry>
+<term>954</term>
+<listitem>
+<para>CommandContext cannot be used <emphasis role="italic">reason</emphasis>.</para>
+</listitem>
+</varlistentry>
+<varlistentry>
+<term>955</term>
+<listitem>
+<para>Command was not issued WITH <emphasis role="italic">keyword</emphasis>; check isRedirected("<emphasis role="italic">argument</emphasis>") first.</para>
+</listitem>
+</varlistentry>
+<varlistentry>
+<term>956</term>
+<listitem>
+<para>No command environment named "<emphasis role="italic">name</emphasis>" is registered.</para>
+</listitem>
+</varlistentry>
+<varlistentry>
+<term>957</term>
+<listitem>
+<para>A condition was already raised for this command.</para>
+</listitem>
+</varlistentry>
+<varlistentry>
+<term>958</term>
+<listitem>
+<para>
+<emphasis role="italic">item</emphasis> "<emphasis role="italic">name</emphasis>" not found; looked for <emphasis role="italic">places</emphasis>.</para>
+</listitem>
+</varlistentry>
+<varlistentry>
+<term>959</term>
+<listitem>
+<para>
+<emphasis role="italic">feature</emphasis> needs <emphasis role="italic">component</emphasis>, which is not installed.</para>
 </listitem>
 </varlistentry>
 <varlistentry>

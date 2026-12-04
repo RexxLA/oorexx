@@ -878,7 +878,7 @@ void Activity::raiseConditionObject(DirectoryClass *source, ConditionObjectMode 
     RexxInternalObject *name = source->get(GlobalNames::CONDITION);
     if (name == OREF_NULL || !isString(name))
     {
-        reportException(Error_Incorrect_method_user_defined, new_string("the condition object has no CONDITION name"));
+        reportException(Error_Incorrect_method_condition_object_entry, GlobalNames::CONDITION, "a string");
     }
     Protected<RexxString> condition = ((RexxString *)name)->upper();
 
@@ -950,7 +950,7 @@ void Activity::completeSyntaxCondition(DirectoryClass *conditionObj)
     wholenumber_t errcode;
     if (code == OREF_NULL || !isString(code) || !validErrorCode((RexxString *)code, errcode))
     {
-        reportException(Error_Incorrect_method_user_defined, new_string("the CODE of a SYNTAX condition object must be a valid error number"));
+        reportException(Error_Incorrect_method_condition_object_entry, GlobalNames::CODE, "a valid error number for a SYNTAX condition");
     }
     RexxInternalObject *additional = conditionObj->get(GlobalNames::ADDITIONAL);
     if (additional == OREF_NULL)
@@ -960,7 +960,7 @@ void Activity::completeSyntaxCondition(DirectoryClass *conditionObj)
     }
     else if (!isArray(additional))
     {
-        reportException(Error_Incorrect_method_user_defined, new_string("the ADDITIONAL of a SYNTAX condition object must be an array"));
+        reportException(Error_Incorrect_method_condition_object_entry, GlobalNames::ADDITIONAL, "an array for a SYNTAX condition");
     }
 
     wholenumber_t primary = (errcode / 1000) * 1000;
@@ -1790,7 +1790,7 @@ void Activity::apiThrow(const char *name, RexxObject *rc, RexxObject *descriptio
 {
     if (name == NULL)
     {
-        reportException(Error_Incorrect_method_user_defined, new_string("Throw needs a condition name"));
+        reportException(Error_Incorrect_method_condition_name, GlobalNames::NULLSTRING);
     }
     Protected<RexxString> condition = new_upper_string(name);
     // the names THROW accepts: one word, or USER and the user condition's name
@@ -1800,7 +1800,7 @@ void Activity::apiThrow(const char *name, RexxObject *rc, RexxObject *descriptio
     {
         if (words != 2)
         {
-            reportException(Error_Incorrect_method_user_defined, new_string("Throw needs USER and one user condition name"));
+            reportException(Error_Incorrect_method_condition_name, new_string(name));
         }
         // "USER name", with one blank, as THROW USER name has it
         condition = first->concatWith(condition->word(IntegerTwo), ' ');
@@ -1812,7 +1812,7 @@ void Activity::apiThrow(const char *name, RexxObject *rc, RexxObject *descriptio
           first->strCompare(GlobalNames::NOSTRING) || first->strCompare(GlobalNames::NOTREADY) ||
           first->strCompare(GlobalNames::NOVALUE)))
     {
-        reportException(Error_Incorrect_method_user_defined, new_string("Throw cannot throw a condition named \"")->concat(condition)->concatWithCstring("\""));
+        reportException(Error_Incorrect_method_condition_name, new_string(name));
     }
     else
     {
@@ -1825,15 +1825,15 @@ void Activity::apiThrow(const char *name, RexxObject *rc, RexxObject *descriptio
         condition->strCompare(GlobalNames::SYNTAX);
     if (hasRC && rc == OREF_NULL)
     {
-        reportException(Error_Incorrect_method_user_defined, new_string("Throw needs an RC for an ERROR, FAILURE or SYNTAX condition"));
+        reportException(Error_Incorrect_method_throw_rc_missing, condition);
     }
     if (!hasRC && rc != OREF_NULL)
     {
-        reportException(Error_Incorrect_method_user_defined, new_string("Throw takes an RC only for an ERROR, FAILURE or SYNTAX condition"));
+        reportException(Error_Incorrect_method_throw_rc_extra, condition);
     }
     if (description != OREF_NULL && !isString(description))
     {
-        reportException(Error_Incorrect_method_user_defined, new_string("the Throw description must be a String"));
+        reportException(Error_Incorrect_method_throw_description, description);
     }
 
     Protected<RexxObject> rcValue = rc;
