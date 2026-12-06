@@ -195,7 +195,7 @@ struct Sock : PeerCheck
     std::atomic<bool> closing{false};  // close has started (UDP: a recv it
                                        // wakes must not read as a datagram)
     bool connected = false;      // UDP: connect was made
-    // ServerSocket~receiveBufferSize and sendBufferSize, as set (0: not set):
+    // TCPServerSocket~receiveBufferSize and sendBufferSize, as set (0: not set):
     // for the sockets it accepts (macOS does not pass the listener's on).
     std::atomic<int> rcvSize{0};
     std::atomic<int> sndSize{0};
@@ -204,6 +204,9 @@ struct Sock : PeerCheck
     // one (see "MulticastSocket"), and the options it is to send with.
     bool shared = false;
     sock_t helper = BAD_SOCKET;
+    // UDP: the last peek found its datagram on the helper, so the next
+    // receive looks there first and returns that datagram (P6)
+    bool peekedHelper = false;
     int mcTtl = 1;
     int mcLoop = 1;
     unsigned mcIf = 0;
@@ -223,6 +226,25 @@ struct Sock : PeerCheck
     std::vector<sock_t> trying;  // the attempts under way (see connectStep)
     std::chrono::steady_clock::time_point nextStart;  // when the next address may be tried
     int connectErr = 0;
+    // The client's local address and port (P7): localFamily 0 when no
+    // address was given (each attempt binds its own family's "any" address,
+    // and only if localPort is not 0).
+    struct sockaddr_storage local;
+    int localFamily = 0;
+    int localPort = 0;
+    // With a local port, one attempt at a time (see connectStep): the index
+    // of the address being tried, the addresses whose attempt was given up
+    // for the next one, and where in addrs the second round of those starts
+    // (0 until it has).
+    size_t tryingAddr = 0;
+    std::vector<size_t> givenUp;
+    size_t retryFrom = 0;
+    // UDP (P8): the socket's own end as bound, before connect chose a source
+    // address for it; disconnect binds it again where a system let it go.
+    struct sockaddr_storage bound;
+    socklen_type boundLen = 0;
+    struct sockaddr_storage helperBound;   // the same, of the helper (NetBSD)
+    socklen_type helperBoundLen = 0;
     Sock(sock_t f) : fd(f) { }
 };
 
@@ -642,7 +664,7 @@ static void schSayGoodbye(Sock *s, Sch *c);
 #endif
 
 // How a socket is closed. CLOSE_NORMAL: TLS says goodbye, and the system
-// goes on sending what it has. CLOSE_ABORT (Socket~abort): the connection
+// goes on sending what it has. CLOSE_ABORT (TCPSocket~abort): the connection
 // is reset at once, nothing more is sent, not even TLS's goodbye.
 enum CloseMode { CLOSE_NORMAL, CLOSE_ABORT };
 
@@ -942,7 +964,7 @@ static TlsOutcome tlsRun(Sock *s, bool hasDeadline, Clock::time_point deadline, 
 
 // OpenSSL is loaded the first time it is needed (ossl.h): from
 // OOSOCKETS_OPENSSL's directory if it is set; else the system's (Linux), the
-// OpenSSL 3 of Homebrew or MacPorts (macOS; Rony, 29/10/2026: the package
+// OpenSSL of Homebrew or MacPorts (macOS; Rony, 29/10/2026: the package
 // manager keeps it current, ooSockets ships none), or the DLLs next to
 // oosockets.dll (Windows, where only DTLS and OOSOCKETS_TLS=openssl need
 // it). Without it the plain sockets work, and every way into OpenSSL's
@@ -951,6 +973,19 @@ static bool opensslHere()
 {
     std::string why;
     return osslLoad(why);
+}
+
+// .TLSOptions~openSSLVersion: the version string of the OpenSSL that
+// ooSockets has loaded, or loads now ("OpenSSL 3.5.1 1 Jul 2025"); .nil if
+// there is none (Rony, 6/12/2026: a program can see which one was taken).
+RexxMethod0(RexxObjectPtr, tls_openssl_version)
+{
+    std::string why;
+    if (!osslLoad(why))
+    {
+        return context->Nil();
+    }
+    return (RexxObjectPtr)context->String(osslVersionText.c_str());
 }
 
 // The error for a way into TLS when OpenSSL is not there.
@@ -2357,7 +2392,7 @@ static bool schHandshaken(Sock *s, Sch *c, SchOutcome &o, SchWant &want)
     return want == SCH_DONE && o.status == TLS_OK;
 }
 
-static SchWant schRecv(Sock *s, Sch *c, size_t max, std::string &got, SchOutcome &o)
+static SchWant schRecv(Sock *s, Sch *c, size_t max, std::string &got, SchOutcome &o, bool peek = false)
 {
     SchWant want = SCH_DONE;
     if (!schHandshaken(s, c, o, want))
@@ -2370,7 +2405,10 @@ static SchWant schRecv(Sock *s, Sch *c, size_t max, std::string &got, SchOutcome
         {
             size_t n = c->plain.size() < max ? c->plain.size() : max;
             got.assign(c->plain, 0, n);
-            c->plain.erase(0, n);
+            if (!peek)
+            {
+                c->plain.erase(0, n);          // a peek leaves it for the next read
+            }
             o.status = TLS_OK;
             return SCH_DONE;
         }
@@ -2617,7 +2655,7 @@ static RexxArrayObject schHandshakeStep(RexxMethodContext *context, Sock *s, dou
     }
 }
 
-// Socket~startTLS and TLSSocket with Schannel: the client's handshake.
+// TCPSocket~startTLS and TLSSocket with Schannel: the client's handshake.
 static RexxArrayObject schStartClient(RexxMethodContext *context, Sock *s, const char *host,
                                       RexxArrayObject trusted, const char *minVersion, double timeout)
 {
@@ -2659,13 +2697,13 @@ static RexxArrayObject schStartClient(RexxMethodContext *context, Sock *s, const
     return schHandshakeStep(context, s, timeout);
 }
 
-static RexxArrayObject schRecvResult(RexxMethodContext *context, Sock *s, size_t max, double timeout)
+static RexxArrayObject schRecvResult(RexxMethodContext *context, Sock *s, size_t max, double timeout, bool peek)
 {
     bool hasDeadline = timeout >= 0;
     Clock::time_point deadline = deadlineFrom(hasDeadline ? timeout : 0);
     std::string got;
     SchOutcome o = schRun(s, hasDeadline, deadline,
-                          [&](Sock *k, Sch *c, SchOutcome &oc) { return schRecv(k, c, max, got, oc); });
+                          [&](Sock *k, Sch *c, SchOutcome &oc) { return schRecv(k, c, max, got, oc, peek); });
     if (o.status == TLS_OK)
     {
         return statusResult(context, "OK", context->NewString(got.data(), got.size()));
@@ -3931,12 +3969,12 @@ RexxMethod1(RexxArrayObject, socket_tlsinfo, CSELF, cself)
 }
 
 
-static RexxArrayObject tlsRecv(RexxMethodContext *context, Sock *s, size_t max, double timeout)
+static RexxArrayObject tlsRecv(RexxMethodContext *context, Sock *s, size_t max, double timeout, bool peek)
 {
 #ifdef _WIN32
     if (s->sch != nullptr)
     {
-        return schRecvResult(context, s, max, timeout);
+        return schRecvResult(context, s, max, timeout, peek);
     }
 #endif
     std::vector<char> buf(max);
@@ -3944,7 +3982,8 @@ static RexxArrayObject tlsRecv(RexxMethodContext *context, Sock *s, size_t max, 
     bool hasDeadline = timeout >= 0;
     Clock::time_point deadline = deadlineFrom(hasDeadline ? timeout : 0);
     TlsOutcome o = tlsRun(s, hasDeadline, deadline,
-                          [&](SSL *ssl) { return SSL_read_ex(ssl, buf.data(), max, &got); });
+                          [&](SSL *ssl) { return peek ? SSL_peek_ex(ssl, buf.data(), max, &got)
+                                                      : SSL_read_ex(ssl, buf.data(), max, &got); });
     if (o.status == TLS_OK)
     {
         return statusResult(context, "OK", context->NewString(buf.data(), got));
@@ -4001,7 +4040,7 @@ static RexxArrayObject tlsSend(RexxMethodContext *context, Sock *s, const char *
 
 
 /*----------------------------------------------------------------------------*/
-/* Socket                                                                     */
+/* TCPSocket                                                                  */
 /*----------------------------------------------------------------------------*/
 
 // A host's addresses are tried as RFC 8305 ("Happy Eyeballs") says, so that
@@ -4093,6 +4132,57 @@ static int refusedError()
 #endif
 }
 
+static int familyError()
+{
+#ifdef _WIN32
+    return WSAEAFNOSUPPORT;
+#else
+    return EAFNOSUPPORT;
+#endif
+}
+
+// P7: binds an attempt's socket to the client's local address and port, if
+// any was given. 0, or the system's error.
+static int bindLocal(Sock *s, sock_t fd, int family)
+{
+    if (s->localFamily == 0 && s->localPort == 0)
+    {
+        return 0;
+    }
+    struct sockaddr_storage ss;
+    socklen_type len;
+    if (s->localFamily != 0)
+    {
+        ss = s->local;
+    }
+    else
+    {
+        memset(&ss, 0, sizeof(ss));                    // "any" of the family
+        ss.ss_family = (unsigned short)family;
+    }
+    if (family == AF_INET)
+    {
+        ((struct sockaddr_in *)&ss)->sin_port = htons((unsigned short)s->localPort);
+        len = sizeof(struct sockaddr_in);
+    }
+    else
+    {
+        ((struct sockaddr_in6 *)&ss)->sin6_port = htons((unsigned short)s->localPort);
+        len = sizeof(struct sockaddr_in6);
+    }
+#ifndef _WIN32
+    // A port given: one still in TIME_WAIT from an earlier connection may be
+    // used again (Rony's P7). Not on Windows, where SO_REUSEADDR would let
+    // the socket take a port another socket is bound to.
+    if (s->localPort != 0)
+    {
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
+    }
+#endif
+    return bind(fd, (const struct sockaddr *)&ss, len) == 0 ? 0 : lastError();
+}
+
 // How far a failed attempt got: a host answered (3), no answer in time
 // (2), no way to the host or its network (1), the rest (0).
 static int connectRank(int e)
@@ -4158,8 +4248,25 @@ static RexxArrayObject connectStep(RexxMethodContext *context, Sock *s, double t
         // last attempt has had its ATTEMPT_DELAY_MS.
         while (s->nextAddr < s->addrs.size() && (s->trying.empty() || Clock::now() >= s->nextStart))
         {
+            // With a local port given (P7), one attempt at a time, since two
+            // cannot both have the port: when its time is up, the attempt
+            // under way is given up for the next address (the last one has
+            // all the time left), and kept for a second round.
+            if (s->localPort != 0 && !s->trying.empty())
+            {
+                endAttempts(s);
+                if (s->retryFrom == 0)
+                {
+                    s->givenUp.push_back(s->tryingAddr);
+                }
+            }
             size_t i = s->nextAddr++;
             const struct sockaddr *sa = (const struct sockaddr *)&s->addrs[i];
+            if (s->localFamily != 0 && sa->sa_family != s->localFamily)
+            {
+                connectFailed(s, familyError());       // the local address cannot reach it
+                continue;
+            }
             sock_t fd = socket(sa->sa_family, SOCK_STREAM, IPPROTO_TCP);
             if (fd == BAD_SOCKET)
             {
@@ -4167,6 +4274,13 @@ static RexxArrayObject connectStep(RexxMethodContext *context, Sock *s, double t
                 continue;
             }
             prepareSocket(fd);
+            int be = bindLocal(s, fd, sa->sa_family);
+            if (be != 0)
+            {
+                connectFailed(s, be);
+                closesock(fd);
+                continue;
+            }
             setBlocking(fd, false);
             if (connect(fd, sa, s->addrLens[i]) == 0)
             {
@@ -4191,7 +4305,42 @@ static RexxArrayObject connectStep(RexxMethodContext *context, Sock *s, double t
                 std::lock_guard<std::mutex> guard(s->mu);
                 s->trying.push_back(fd);
             }
+            s->tryingAddr = i;
             s->nextStart = Clock::now() + std::chrono::milliseconds(ATTEMPT_DELAY_MS);
+            if (s->retryFrom != 0)
+            {
+                // The second round: each address its share of the time
+                // left (the last one all of it); without a deadline, until
+                // it fails.
+                size_t left = s->addrs.size() - i;
+                if (hasDeadline)
+                {
+                    Clock::time_point now = Clock::now();
+                    s->nextStart = now + (deadline - now) / (long long)left;
+                }
+                else
+                {
+                    s->nextStart = Clock::time_point::max();
+                }
+            }
+        }
+        if (s->trying.empty() && !s->givenUp.empty() && (!hasDeadline || Clock::now() < deadline))
+        {
+            // With a local port, the last address has failed, and some were
+            // given up after their quarter of a second, perhaps only slow (a
+            // far server, a satellite or mobile link): they are tried again,
+            // one at a time, in the same order, with the time left (Rony,
+            // 6/12/2026, P7's point 3). Only once.
+            s->retryFrom = s->addrs.size();
+            for (size_t g : s->givenUp)
+            {
+                struct sockaddr_storage again = s->addrs[g];
+                socklen_type againLen = s->addrLens[g];
+                s->addrs.push_back(again);
+                s->addrLens.push_back(againLen);
+            }
+            s->givenUp.clear();
+            continue;
         }
         if (s->trying.empty())
         {
@@ -4347,13 +4496,43 @@ static int addAddresses(Sock *s, const char *host, const char *port)
     return 0;
 }
 
-// nConnect(host, port, timeout, list): timeout < 0 means none (the
-// system's). The Sock is made at once, without a socket; see connectStep.
-// list 1 (the tests only: oosockets.cls, Socket's init): host is several
-// hosts separated by blanks, whose addresses are tried in the order given.
-RexxMethod4(RexxArrayObject, socket_connect, CSTRING, host, CSTRING, port, double, timeout, int, list)
+// nConnect(host, port, timeout, list, localAddress, localPort): timeout < 0
+// means none (the system's). The Sock is made at once, without a socket;
+// see connectStep. list 1 (a collection given as the host: oosockets.cls,
+// TCPSocket's init): host is several hosts separated by blanks, whose
+// addresses are tried in the order given. localAddress "" and localPort 0:
+// the system's choice (P7); a localAddress that is a name: its first
+// address, as a TCPServerSocket's.
+RexxMethod6(RexxArrayObject, socket_connect, CSTRING, host, CSTRING, port, double, timeout, int, list,
+            CSTRING, localAddress, int, localPort)
 {
     Sock *s = new Sock(BAD_SOCKET);
+    s->localPort = localPort;
+    if (*localAddress != '\0')
+    {
+        struct addrinfo hints;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_protocol = IPPROTO_TCP;
+        hints.ai_flags = AI_PASSIVE;
+        struct addrinfo *la = nullptr;
+        int lrc = getaddrinfo(localAddress, nullptr, &hints, &la);
+        if (lrc != 0)
+        {
+            // "local address <it>: unknown host", not the host's error
+            delete s;
+            RexxArrayObject r = gaiErrorResult(context, lrc);
+            std::string text = std::string("local address ") + localAddress + ": " +
+                context->ObjectToStringValue(context->ArrayAt(r, 2));
+            context->ArrayPut(r, context->String(text.c_str(), text.size()), 2);
+            return r;
+        }
+        memset(&s->local, 0, sizeof(s->local));
+        memcpy(&s->local, la->ai_addr, la->ai_addrlen);
+        s->localFamily = la->ai_family;
+        freeaddrinfo(la);
+    }
     int rc = 0;
     if (list)
     {
@@ -4410,7 +4589,7 @@ RexxMethod2(RexxArrayObject, socket_connect_more, CSELF, cself, double, timeout)
     return connectStep(context, s, timeout);
 }
 
-// nAdopt(pointer): a socket that ServerSocket~accept made.
+// nAdopt(pointer): a socket that TCPServerSocket~accept made.
 RexxMethod1(RexxObjectPtr, socket_adopt, POINTER, p)
 {
     setCself(context, (Sock *)p);
@@ -4419,10 +4598,11 @@ RexxMethod1(RexxObjectPtr, socket_adopt, POINTER, p)
 
 // nRecv(max, timeout): up to max bytes, waiting at most timeout seconds
 // (< 0: as long as it takes; 0: only what is already there); "AGAIN" and
-// the seconds left after SLICE_MS.
-RexxMethod3(RexxArrayObject, socket_recv, CSELF, cself, size_t, max, double, timeout)
+// the seconds left after SLICE_MS. nPeek(max, timeout): the same, but the
+// bytes stay where they are, for the next read (MSG_PEEK; over TLS,
+// SSL_peek_ex or Schannel's decrypted bytes): P6.
+static RexxArrayObject recvOrPeek(RexxMethodContext *context, Sock *s, size_t max, double timeout, bool peek)
 {
-    Sock *s = (Sock *)cself;
     if (s == nullptr || s->fd == BAD_SOCKET)
     {
         return closedResult(context);
@@ -4433,7 +4613,7 @@ RexxMethod3(RexxArrayObject, socket_recv, CSELF, cself, size_t, max, double, tim
     }
     if (isTls(s))
     {
-        return tlsRecv(context, s, max, timeout);
+        return tlsRecv(context, s, max, timeout, peek);
     }
     bool hasDeadline = timeout >= 0;
     Clock::time_point deadline = deadlineFrom(hasDeadline ? timeout : 0);
@@ -4445,7 +4625,7 @@ RexxMethod3(RexxArrayObject, socket_recv, CSELF, cself, size_t, max, double, tim
         {
             return closedResult(context);
         }
-        long n = (long)recv(fd, buf.data(), (int)max, 0);
+        long n = (long)recv(fd, buf.data(), (int)max, peek ? MSG_PEEK : 0);
         if (n > 0)
         {
             return statusResult(context, "OK", context->NewString(buf.data(), (size_t)n));
@@ -4478,6 +4658,16 @@ RexxMethod3(RexxArrayObject, socket_recv, CSELF, cself, size_t, max, double, tim
             return errorResult(context, err);
         }
     }
+}
+
+RexxMethod3(RexxArrayObject, socket_recv, CSELF, cself, size_t, max, double, timeout)
+{
+    return recvOrPeek(context, (Sock *)cself, max, timeout, false);
+}
+
+RexxMethod3(RexxArrayObject, socket_peek, CSELF, cself, size_t, max, double, timeout)
+{
+    return recvOrPeek(context, (Sock *)cself, max, timeout, true);
 }
 
 // nSend(data, timeout): all of data, or an error / timeout. The result
@@ -4714,7 +4904,7 @@ RexxMethod3(RexxArrayObject, socket_keep_option, CSELF, cself, CSTRING, which, i
     return statusResult(context, "OK");
 }
 
-// nLingerWait(timeout) (Socket~close with linger set, after nShutdown):
+// nLingerWait(timeout) (TCPSocket~close with linger set, after nShutdown):
 // waits until the peer has closed its end too, which it does after it has
 // read everything; what it still sends is read and dropped. "OK" (the end
 // of the stream), "TIMEOUT", "AGAIN" and the seconds left, or an error
@@ -4794,7 +4984,7 @@ RexxMethod2(RexxArrayObject, socket_linger_wait, CSELF, cself, double, timeout)
     }
 }
 
-// nAbort (Socket~abort): the connection is reset; see closeSock.
+// nAbort (TCPSocket~abort): the connection is reset; see closeSock.
 RexxMethod1(RexxObjectPtr, socket_abort, CSELF, cself)
 {
     (void)context;
@@ -4803,7 +4993,7 @@ RexxMethod1(RexxObjectPtr, socket_abort, CSELF, cself)
 }
 
 // nBufferSize(which, bytes): SO_RCVBUF ("R") or SO_SNDBUF ("S") of a
-// Socket, a ServerSocket or a UDPSocket. bytes > 0 sets it, -1 only asks.
+// TCPSocket, a TCPServerSocket or a UDPSocket. bytes > 0 sets it, -1 only asks.
 // Returns "OK" and the size the system says the buffer has now (not always
 // what was asked for: Linux doubles it, and every system has its limits).
 RexxMethod3(RexxArrayObject, sock_buffer_size, CSELF, cself, CSTRING, which, int, bytes)
@@ -4826,7 +5016,7 @@ RexxMethod3(RexxArrayObject, sock_buffer_size, CSELF, cself, CSTRING, which, int
         {
             setsockopt(helper, SOL_SOCKET, option, (const char *)&bytes, sizeof(bytes));
         }
-        // a ServerSocket's: see server_accept
+        // a TCPServerSocket's: see server_accept
         (option == SO_SNDBUF ? s->sndSize : s->rcvSize) = bytes;
     }
     int size = 0;
@@ -4842,7 +5032,7 @@ RexxMethod3(RexxArrayObject, sock_buffer_size, CSELF, cself, CSTRING, which, int
 /* option: the system's socket options by name                                */
 /*----------------------------------------------------------------------------*/
 
-// The options option(name [, value]) reaches (Socket, ServerSocket and
+// The options option(name [, value]) reaches (TCPSocket, TCPServerSocket and
 // UDPSocket), by the names the systems give them. Each is compiled in where
 // the system's headers have it; whether the system then takes it for a given
 // socket is the system's business (its error is reported).
@@ -5123,22 +5313,48 @@ static int setPair(sock_t fd, const OptPair &p, int value)
     return setsockopt(fd, p.level, p.option, (const char *)&value, sizeof(value)) == 0 ? 0 : lastError();
 }
 
-// nOptions (.Socket~options): a StringTable of every name of the table,
-// the same on every system, with the value the system gives the option of
-// a new socket: asked, at every call, of a scratch socket of each kind,
-// and taken from the first that answers, in the order TCP over IPv4, TCP
-// over IPv6, UDP over IPv4, UDP over IPv6. .nil: no socket of this system
-// (as it is configured) answers. The headers alone do not say: Windows'
+// nOptions(kind, first) (the classes' options, kind "TCP", "UDP" or
+// "MULTICAST"): a
+// StringTable of every name of the table, the same on every system, with
+// the value the system gives the option of a new socket of that kind:
+// asked, at every call, of a scratch socket over IPv4 and one over IPv6,
+// and taken from the first that answers, first "IPv4" or "IPv6" (a socket
+// made without an address is IPv6's, where there is IPv6: its
+// IPV6_UNICAST_HOPS is -1 on macOS and NetBSD, and 60 on Solaris, where
+// IPv4's IP_TTL is 64). .nil: no socket of this kind on
+// this system (as it is configured) answers (TCP_NODELAY on UDP). The headers alone do not say: Windows'
 // define SO_RCVLOWAT, which it does not have, and an older Windows 10 has
 // not the keep-alive options its SDK names. The names oosockets.cls
 // answers, SO_TYPE and SO_ERROR are .nil here: oosockets.cls sets them.
-RexxMethod0(RexxObjectPtr, socket_options)
+static void datagramBuffers(sock_t fd);
+
+RexxMethod2(RexxObjectPtr, socket_options, CSTRING, kind, CSTRING, first)
 {
-    sock_t scratch[4];
-    scratch[0] = socket(AF_INET, SOCK_STREAM, 0);
-    scratch[1] = socket(AF_INET6, SOCK_STREAM, 0);
-    scratch[2] = socket(AF_INET, SOCK_DGRAM, 0);
-    scratch[3] = socket(AF_INET6, SOCK_DGRAM, 0);
+    bool multicast = strcmp(kind, "MULTICAST") == 0;
+    int type = strcmp(kind, "TCP") == 0 ? SOCK_STREAM : SOCK_DGRAM;
+    bool six = strcmp(first, "IPv6") == 0;
+    sock_t scratch[2];
+    scratch[0] = socket(six ? AF_INET6 : AF_INET, type, 0);
+    scratch[1] = socket(six ? AF_INET : AF_INET6, type, 0);
+    for (sock_t fd : scratch)
+    {
+        if (fd != BAD_SOCKET && type == SOCK_DGRAM)
+        {
+            datagramBuffers(fd);          // as every UDP socket of ours
+        }
+    }
+    // A socket made without an address takes IPv6 and IPv4 (server_listen,
+    // openDatagram), except a MulticastSocket's split in two (MCAST_SPLIT).
+    if (six && scratch[0] != BAD_SOCKET)
+    {
+        int only6 = 0;
+#ifdef MCAST_SPLIT
+        only6 = multicast ? 1 : 0;
+#else
+        (void)multicast;
+#endif
+        setsockopt(scratch[0], IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&only6, sizeof(only6));
+    }
     RexxStringTableObject all = context->NewStringTable();
     for (const OptInfo &o : optionTable)
     {
@@ -5192,7 +5408,7 @@ RexxMethod0(RexxObjectPtr, socket_options)
 }
 
 // nOption(name, set, value): one option of the table, of the socket of a
-// Socket, a ServerSocket or a UDPSocket (sock_option), of a DTLSSocket or a
+// TCPSocket, a TCPServerSocket or a UDPSocket (sock_option), of a DTLSSocket or a
 // DTLSServerSocket (dtls_option). set 1: value is set first. Returns
 // "OK" and the value the system says the option has now; "UNKNOWN" (no such
 // name), "REXX" (oosockets.cls answers it), "READONLY" (it cannot be set),
@@ -5368,7 +5584,7 @@ RexxMethod1(RexxArrayObject, socket_shutdown, CSELF, cself)
     return statusResult(context, "OK");
 }
 
-// nClose: shared by Socket and ServerSocket. Closing twice is harmless.
+// nClose: shared by TCPSocket and TCPServerSocket. Closing twice is harmless.
 RexxMethod1(RexxObjectPtr, sock_close, CSELF, cself)
 {
     (void)context;
@@ -5428,7 +5644,7 @@ RexxMethod2(RexxArrayObject, sock_address, CSELF, cself, CSTRING, which)
     return r;
 }
 
-// Socket~resolve(host): the host's addresses as strings, IPv6 and IPv4,
+// Network~resolve(host): the host's addresses as strings, IPv6 and IPv4,
 // in the order the system gives them, without duplicates.
 RexxMethod1(RexxArrayObject, socket_resolve, CSTRING, host)
 {
@@ -5469,8 +5685,87 @@ RexxMethod1(RexxArrayObject, socket_resolve, CSTRING, host)
 }
 
 
+// Network~hostName(address) (P10): the name of an address, by a reverse
+// lookup (getnameinfo, NI_NAMEREQD). "OK" and the name; "OK" and the
+// address itself (as resolve writes it) when it has no name, as Java's
+// getCanonicalHostName; "BADADDRESS" when it is not an IP address; or the
+// lookup's error.
+RexxMethod1(RexxArrayObject, socket_hostname, CSTRING, address)
+{
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_flags = AI_NUMERICHOST;
+    struct addrinfo *list = nullptr;
+    if (*address == '\0' || getaddrinfo(address, nullptr, &hints, &list) != 0 || list == nullptr)
+    {
+        return statusResult(context, "BADADDRESS");
+    }
+    std::string text;
+    int port;
+    addressText(list->ai_addr, text, port);
+    char name[NI_MAXHOST];
+    int rc = getnameinfo(list->ai_addr, (socklen_type)list->ai_addrlen, name, sizeof(name), nullptr, 0, NI_NAMEREQD);
+    freeaddrinfo(list);
+    if (rc == EAI_NONAME
+#if defined(EAI_NODATA) && EAI_NODATA != EAI_NONAME
+        || rc == EAI_NODATA
+#endif
+       )
+    {
+        return statusResult(context, "OK", context->String(text.c_str(), text.size()));
+    }
+    if (rc != 0)
+    {
+        return gaiErrorResult(context, rc);
+    }
+    return statusResult(context, "OK", context->String(name));
+}
+
+// Network~canonicalName(host) (P10): the host's canonical name, as the
+// system's resolver gives it (getaddrinfo, AI_CANONNAME); the host itself
+// where the resolver gives none.
+RexxMethod1(RexxArrayObject, socket_canonname, CSTRING, host)
+{
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    // An address is its own canonical name, as resolve writes it (Solaris
+    // gave 127.0.0.1's as ::ffff:127.0.0.1: measured, platforms.yml).
+    hints.ai_flags = AI_NUMERICHOST;
+    struct addrinfo *list = nullptr;
+    if (getaddrinfo(host, nullptr, &hints, &list) == 0 && list != nullptr)
+    {
+        std::string text;
+        int port;
+        addressText(list->ai_addr, text, port);
+        freeaddrinfo(list);
+        if (!text.empty())
+        {
+            return statusResult(context, "OK", context->String(text.c_str(), text.size()));
+        }
+    }
+    list = nullptr;
+    hints.ai_flags = AI_CANONNAME;
+    int rc = getaddrinfo(host, nullptr, &hints, &list);
+    if (rc != 0)
+    {
+        return gaiErrorResult(context, rc);
+    }
+    std::string name = host;
+    if (list != nullptr && list->ai_canonname != nullptr && *list->ai_canonname != '\0')
+    {
+        name = list->ai_canonname;
+    }
+    freeaddrinfo(list);
+    return statusResult(context, "OK", context->String(name.c_str(), name.size()));
+}
+
+
 /*----------------------------------------------------------------------------*/
-/* ServerSocket                                                               */
+/* TCPServerSocket                                                            */
 /*----------------------------------------------------------------------------*/
 
 static int bindAndListen(sock_t fd, const struct sockaddr *sa, socklen_type len, int backlog)
@@ -5593,7 +5888,7 @@ RexxMethod3(RexxArrayObject, server_listen, CSTRING, port, CSTRING, address, int
     return errorResult(context, lastErr);
 }
 
-// nAccept(timeout): "OK" and a .Pointer for Socket's nAdopt, or
+// nAccept(timeout): "OK" and a .Pointer for TCPSocket's nAdopt, or
 // "TIMEOUT", or "AGAIN" and the seconds left, or an error.
 RexxMethod2(RexxArrayObject, server_accept, CSELF, cself, double, timeout)
 {
@@ -5616,7 +5911,7 @@ RexxMethod2(RexxArrayObject, server_accept, CSELF, cself, double, timeout)
         {
             prepareSocket(fd);
             setBlocking(fd, false);
-            // The sizes set on the ServerSocket: most systems give them to
+            // The sizes set on the TCPServerSocket: most systems give them to
             // the socket accepted, macOS gives it its own (measured, CI).
             int size = s->rcvSize;
             if (size > 0)
@@ -5688,7 +5983,7 @@ RexxMethod2(RexxArrayObject, server_accept, CSELF, cself, double, timeout)
 /* UDPSocket (UDP)                                                            */
 /*                                                                            */
 /* One socket, bound at creation. Without an address, IPv6 and IPv4 on one    */
-/* socket (IPv4 only where there is no IPv6), as ServerSocket. A host to      */
+/* socket (IPv4 only where there is no IPv6), as TCPServerSocket. A host to   */
 /* send to is resolved on every send; when it has IPv4 and IPv6 addresses,    */
 /* IPv4 is used if the socket takes it (as Java does by default), since UDP,  */
 /* unlike TCP, cannot try the next address when nobody answers.              */
@@ -6174,6 +6469,8 @@ static RexxArrayObject datagramTarget(RexxMethodContext *context, Sock *s, const
 
 // nConnect(host, port): from now on, send goes there and only its
 // datagrams are received.
+static void noteBound(Sock *s, sock_t fd);
+
 RexxMethod3(RexxArrayObject, udp_connect, CSELF, cself, CSTRING, host, CSTRING, port)
 {
     Sock *s = (Sock *)cself;
@@ -6194,6 +6491,21 @@ RexxMethod3(RexxArrayObject, udp_connect, CSELF, cself, CSTRING, host, CSTRING, 
         // The half the peer is on is connected and, from now on, the only
         // one read and sent on; an earlier connect of the other is undone.
         bool v4 = to.ss_family == AF_INET;
+        if (!s->connected || s->only != (v4 ? 4 : 6))
+        {
+            if (v4)
+            {
+                s->helperBoundLen = sizeof(s->helperBound);
+                if (getsockname(s->helper, (struct sockaddr *)&s->helperBound, &s->helperBoundLen) != 0)
+                {
+                    s->helperBoundLen = 0;
+                }
+            }
+            else
+            {
+                noteBound(s, s->fd);
+            }
+        }
         struct sockaddr none;
         memset(&none, 0, sizeof(none));
         none.sa_family = AF_UNSPEC;
@@ -6210,6 +6522,10 @@ RexxMethod3(RexxArrayObject, udp_connect, CSELF, cself, CSTRING, host, CSTRING, 
         return statusResult(context, "OK");
     }
 #endif
+    if (!s->connected)
+    {
+        noteBound(s, s->fd);
+    }
     if (connect(s->fd, (struct sockaddr *)&to, toLen) != 0)
     {
         return errorResult(context, lastError());
@@ -6217,6 +6533,132 @@ RexxMethod3(RexxArrayObject, udp_connect, CSELF, cself, CSTRING, host, CSTRING, 
     s->connected = true;
     connReset(s->fd, true);
     return statusResult(context, "OK");
+}
+
+// Undoes a connect (P8): the socket of IPv6 or IPv4 is connected to
+// "nothing" (disconnectOnly). Linux also lets go of the port of a socket bound
+// to port 0 (measured: the next send took another), so it is bound again
+// to the same address and port, which a UDPSocket keeps, as Java's. macOS
+// keeps the port but puts a socket bound to one address on every address
+// again (XNU's udp_disconnect; measured): that cannot be undone without
+// making another socket, which would lose its options and groups.
+static int disconnectOnly(sock_t fd);
+static int disconnectSocket(sock_t fd, const struct sockaddr_storage &bound, socklen_type boundLen)
+{
+    int e = disconnectOnly(fd);
+    if (e != 0)
+    {
+        return e;
+    }
+    struct sockaddr_storage after;
+    socklen_type afterLen = sizeof(after);
+    if (boundLen > 0 && getsockname(fd, (struct sockaddr *)&after, &afterLen) == 0)
+    {
+        unsigned short now = after.ss_family == AF_INET6 ? ((struct sockaddr_in6 *)&after)->sin6_port
+                                                         : ((struct sockaddr_in *)&after)->sin_port;
+        if (now == 0 && bind(fd, (const struct sockaddr *)&bound, boundLen) != 0)
+        {
+            return lastError();
+        }
+    }
+    return 0;
+}
+
+// The end a UDP socket was bound to, before its first connect.
+static void noteBound(Sock *s, sock_t fd)
+{
+    s->boundLen = sizeof(s->bound);
+    if (getsockname(fd, (struct sockaddr *)&s->bound, &s->boundLen) != 0)
+    {
+        s->boundLen = 0;
+    }
+}
+
+static int disconnectOnly(sock_t fd)
+{
+    int rc;
+#if defined(_WIN32) || defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__DragonFly__)
+    // Windows, macOS and the BSDs: the family's address of zeros (as the
+    // JDK's disconnect0). macOS answers EADDRNOTAVAIL for a socket of IPv6
+    // and has disconnected it (measured, CI).
+    struct sockaddr_storage ss;
+    socklen_type len = sizeof(ss);
+    if (getsockname(fd, (struct sockaddr *)&ss, &len) != 0)
+    {
+        return lastError();
+    }
+    int family = ss.ss_family;
+    memset(&ss, 0, sizeof(ss));
+    ss.ss_family = (unsigned short)family;
+    len = family == AF_INET6 ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
+  #ifndef _WIN32
+    ((struct sockaddr *)&ss)->sa_len = (unsigned char)len;
+  #endif
+    rc = connect(fd, (struct sockaddr *)&ss, len);
+#else
+    struct sockaddr none;
+    memset(&none, 0, sizeof(none));
+    none.sa_family = AF_UNSPEC;
+    rc = connect(fd, &none, sizeof(none));
+#endif
+    if (rc == 0)
+    {
+        return 0;
+    }
+    int e = lastError();
+    // Whatever the system answered, a socket with no peer any more is
+    // disconnected (macOS: EADDRNOTAVAIL; the BSDs: EAFNOSUPPORT).
+    struct sockaddr_storage peer;
+    socklen_type peerLen = sizeof(peer);
+    if (getpeername(fd, (struct sockaddr *)&peer, &peerLen) != 0)
+    {
+        return 0;
+    }
+    return e;
+}
+
+// nDisconnect: see disconnectSocket.
+RexxMethod1(RexxArrayObject, udp_disconnect, CSELF, cself)
+{
+    Sock *s = (Sock *)cself;
+    if (s == nullptr || s->fd == BAD_SOCKET)
+    {
+        return closedResult(context);
+    }
+#ifdef __FreeBSD__
+    // FreeBSD 14 takes a disconnected UDP socket out of its lookup table
+    // and does not put it back: it sends, and receives nothing ever again,
+    // whichever way it is disconnected; nor can it be bound again, since it
+    // keeps its port (measured, platforms.yml, FreeBSD 14.3). The socket
+    // stays connected, and this system has no disconnect.
+    (void)disconnectSocket;
+    return errorArray(context, "disconnect is not supported on this system", "EOPNOTSUPP", EOPNOTSUPP,
+                      "", "SOCKET");
+#else
+#ifdef MCAST_SPLIT
+    if (s->split)
+    {
+        // Both halves read and sent on again (only one was connected).
+        int e = disconnectSocket(s->only == 4 ? s->helper : s->fd, s->only == 4 ? s->helperBound : s->bound,
+                                 s->only == 4 ? s->helperBoundLen : s->boundLen);
+        if (e != 0)
+        {
+            return errorResult(context, e);
+        }
+        s->only = 0;
+        s->connected = false;
+        return statusResult(context, "OK");
+    }
+#endif
+    int e = disconnectSocket(s->fd, s->bound, s->boundLen);
+    if (e != 0)
+    {
+        return errorResult(context, e);
+    }
+    s->connected = false;
+    connReset(s->fd, false);
+    return statusResult(context, "OK");
+#endif
 }
 
 // The most a datagram can carry to an address: 65,507 bytes over IPv4 (an
@@ -6324,26 +6766,34 @@ RexxMethod4(RexxArrayObject, udp_send, CSELF, cself, RexxStringObject, data, CST
 
 // One datagram from fd, as recvfrom; dropped: see receiveFiltered.
 static long receiveOne(Sock *s, sock_t fd, std::vector<char> &buf, struct sockaddr_storage &from,
-                       socklen_type &fromLen, bool &dropped)
+                       socklen_type &fromLen, bool &dropped, int flags = 0)
 {
     dropped = false;
 #ifdef MCAST_FILTER
     if (s->filter)
     {
-        return receiveFiltered(s, fd, buf.data(), buf.size(), from, fromLen, dropped);
+        long n = receiveFiltered(s, fd, buf.data(), buf.size(), from, fromLen, dropped, flags);
+        if (n >= 0 && dropped && (flags & MSG_PEEK) != 0)
+        {
+            // not for this socket: a peek must not see it again, so it goes
+            struct sockaddr_storage other;
+            socklen_type otherLen = sizeof(other);
+            recvfrom(fd, buf.data(), (int)buf.size(), 0, (struct sockaddr *)&other, &otherLen);
+        }
+        return n;
     }
 #else
     (void)s;
 #endif
-    return (long)recvfrom(fd, buf.data(), (int)buf.size(), 0, (struct sockaddr *)&from, &fromLen);
+    return (long)recvfrom(fd, buf.data(), (int)buf.size(), flags, (struct sockaddr *)&from, &fromLen);
 }
 
 // nReceive(timeout): "OK", data, address, port; or "TIMEOUT"; or "AGAIN"
 // and the seconds left; or an error.
-// timeout < 0: as long as it takes.
-RexxMethod2(RexxArrayObject, udp_receive, CSELF, cself, double, timeout)
+// timeout < 0: as long as it takes. nPeek(timeout): the same, but the
+// datagram stays, and is what the next receive returns (P6).
+static RexxArrayObject udpReceive(RexxMethodContext *context, Sock *s, double timeout, bool peek)
 {
-    Sock *s = (Sock *)cself;
     if (s == nullptr || s->fd == BAD_SOCKET || s->closing)
     {
         return closedResult(context);
@@ -6368,13 +6818,28 @@ RexxMethod2(RexxArrayObject, udp_receive, CSELF, cself, double, timeout)
         socklen_type fromLen = sizeof(from);
         memset(&from, 0, sizeof(from));
         bool dropped = false;
-        long n = receiveOne(s, fd, buf, from, fromLen, dropped);
-        if (n < 0 && helper != BAD_SOCKET && wouldBlock(lastError()))
+        int flags = peek ? MSG_PEEK : 0;
+        // After a peek that found its datagram on the helper, the helper
+        // first: the datagram peeked is the one received.
+        sock_t first = fd, second = helper;
+        if (s->peekedHelper && helper != BAD_SOCKET)
+        {
+            first = helper;
+            second = fd;
+        }
+        long n = receiveOne(s, first, buf, from, fromLen, dropped, flags);
+        sock_t from_fd = first;
+        if (n < 0 && second != BAD_SOCKET && wouldBlock(lastError()))
         {
             // The helper (see "MulticastSocket"): what is sent to the
             // port over IPv4 may reach it rather than this socket.
             fromLen = sizeof(from);
-            n = receiveOne(s, helper, buf, from, fromLen, dropped);
+            n = receiveOne(s, second, buf, from, fromLen, dropped, flags);
+            from_fd = second;
+        }
+        if (n >= 0 && !dropped)
+        {
+            s->peekedHelper = peek && from_fd == helper && helper != BAD_SOCKET;
         }
         // close in another activity wakes the wait (Linux: as an empty
         // datagram); that is not something received.
@@ -6445,6 +6910,16 @@ RexxMethod2(RexxArrayObject, udp_receive, CSELF, cself, double, timeout)
     }
 }
 
+RexxMethod2(RexxArrayObject, udp_receive, CSELF, cself, double, timeout)
+{
+    return udpReceive(context, (Sock *)cself, timeout, false);
+}
+
+RexxMethod2(RexxArrayObject, udp_peek, CSELF, cself, double, timeout)
+{
+    return udpReceive(context, (Sock *)cself, timeout, true);
+}
+
 // nAvailable: "OK" and the size of the next datagram, 0 if none waits (or
 // the socket is closed). Looked at, not taken: the system's own count
 // (FIONREAD) is of every datagram that waits on Windows, and has the
@@ -6464,6 +6939,10 @@ RexxMethod1(RexxArrayObject, udp_available, CSELF, cself)
         fds[1] = BAD_SOCKET;
     }
 #endif
+    if (s->peekedHelper && fds[1] != BAD_SOCKET)
+    {
+        std::swap(fds[0], fds[1]);           // as receive looks (P6)
+    }
     for (sock_t fd : fds)
     {
         if (fd == BAD_SOCKET)
@@ -6610,14 +7089,10 @@ static bool interfaceIndex(const char *what, unsigned &index)
     }
     if (rc == NO_ERROR)
     {
-        std::wstring wide;
-        for (const char *p = what; *p; p++)
-        {
-            wide += (wchar_t)(unsigned char)*p;
-        }
+        std::wstring name = wide(what);              // UTF-8, as interfaces gives it
         for (IP_ADAPTER_ADDRESSES *a = (IP_ADAPTER_ADDRESSES *)buf.data(); a != nullptr && index == 0; a = a->Next)
         {
-            if (!isAddr && a->FriendlyName != nullptr && _wcsicmp(a->FriendlyName, wide.c_str()) == 0)
+            if (!isAddr && a->FriendlyName != nullptr && _wcsicmp(a->FriendlyName, name.c_str()) == 0)
             {
                 index = a->IfIndex != 0 ? a->IfIndex : a->Ipv6IfIndex;
             }
@@ -6679,6 +7154,189 @@ static bool interfaceIPv4(unsigned index, struct in_addr &out)
     return found;
 }
 #endif
+
+/*----------------------------------------------------------------------------*/
+/* This machine (P11): its name, its interfaces and their addresses.          */
+/*----------------------------------------------------------------------------*/
+
+// One interface, as the system lists it.
+struct Iface
+{
+    std::string name;
+    unsigned index = 0;
+    bool up = false;
+    bool loopback = false;
+    bool multicast = false;
+    std::vector<std::string> addresses;
+};
+
+// The interfaces, in the system's order; false (and e the error) if they
+// cannot be listed.
+static bool listInterfaces(std::vector<Iface> &out, int &e)
+{
+#ifdef _WIN32
+    ULONG size = 16384;
+    std::vector<char> buf(size);
+    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG rc = GetAdaptersAddresses(AF_UNSPEC, flags, nullptr, (IP_ADAPTER_ADDRESSES *)buf.data(), &size);
+    if (rc == ERROR_BUFFER_OVERFLOW)
+    {
+        buf.resize(size);
+        rc = GetAdaptersAddresses(AF_UNSPEC, flags, nullptr, (IP_ADAPTER_ADDRESSES *)buf.data(), &size);
+    }
+    if (rc != NO_ERROR)
+    {
+        e = (int)rc;
+        return false;
+    }
+    for (IP_ADAPTER_ADDRESSES *a = (IP_ADAPTER_ADDRESSES *)buf.data(); a != nullptr; a = a->Next)
+    {
+        Iface i;
+        // The friendly name ("Ethernet"), which joinGroup and
+        // networkInterface take on Windows.
+        i.name = a->FriendlyName != nullptr ? narrow(a->FriendlyName) : std::string(a->AdapterName);
+        i.index = a->IfIndex != 0 ? a->IfIndex : a->Ipv6IfIndex;
+        i.up = a->OperStatus == IfOperStatusUp;
+        i.loopback = a->IfType == IF_TYPE_SOFTWARE_LOOPBACK;
+        i.multicast = (a->Flags & IP_ADAPTER_NO_MULTICAST) == 0;
+        for (IP_ADAPTER_UNICAST_ADDRESS *u = a->FirstUnicastAddress; u != nullptr; u = u->Next)
+        {
+            std::string text;
+            int port;
+            addressText(u->Address.lpSockaddr, text, port);
+            if (!text.empty())
+            {
+                i.addresses.push_back(text);
+            }
+        }
+        out.push_back(i);
+    }
+    return true;
+#else
+    struct ifaddrs *ifs = nullptr;
+    if (getifaddrs(&ifs) != 0)
+    {
+        e = errno;
+        return false;
+    }
+    for (struct ifaddrs *a = ifs; a != nullptr; a = a->ifa_next)
+    {
+        if (a->ifa_name == nullptr)
+        {
+            continue;
+        }
+        Iface *i = nullptr;
+        for (auto &k : out)
+        {
+            if (k.name == a->ifa_name)
+            {
+                i = &k;
+            }
+        }
+        if (i == nullptr)
+        {
+            Iface n;
+            n.name = a->ifa_name;
+            n.index = if_nametoindex(a->ifa_name);
+            out.push_back(n);
+            i = &out.back();
+        }
+        i->up = i->up || (a->ifa_flags & IFF_UP) != 0;
+        i->loopback = i->loopback || (a->ifa_flags & IFF_LOOPBACK) != 0;
+        i->multicast = i->multicast || (a->ifa_flags & IFF_MULTICAST) != 0;
+        if (a->ifa_addr != nullptr && (a->ifa_addr->sa_family == AF_INET || a->ifa_addr->sa_family == AF_INET6))
+        {
+            std::string text;
+            int port;
+            addressText(a->ifa_addr, text, port);
+            if (!text.empty())
+            {
+                i->addresses.push_back(text);
+            }
+        }
+    }
+    freeifaddrs(ifs);
+    return true;
+#endif
+}
+
+static RexxArrayObject listError(RexxMethodContext *context, int e)
+{
+#ifdef _WIN32
+    return errorArray(context, "the network interfaces cannot be listed: " + systemText(e), "", e,
+                      systemText(e), "SOCKET");
+#else
+    return errorResult(context, e);
+#endif
+}
+
+// nInterfaces: "OK" and an array of interfaces, each an array: name,
+// index, up, loopback, multicast (1 or 0), and an array of its addresses.
+RexxMethod0(RexxArrayObject, socket_interfaces)
+{
+    std::vector<Iface> all;
+    int e = 0;
+    if (!listInterfaces(all, e))
+    {
+        return listError(context, e);
+    }
+    RexxArrayObject r = context->NewArray(all.size());
+    for (auto &i : all)
+    {
+        RexxArrayObject one = context->NewArray(6);
+        context->ArrayAppendString(one, i.name.c_str(), i.name.size());
+        context->ArrayAppend(one, context->UnsignedInt32ToObject(i.index));
+        context->ArrayAppend(one, context->Logical(i.up));
+        context->ArrayAppend(one, context->Logical(i.loopback));
+        context->ArrayAppend(one, context->Logical(i.multicast));
+        RexxArrayObject addrs = context->NewArray(i.addresses.size());
+        for (auto &a : i.addresses)
+        {
+            context->ArrayAppendString(addrs, a.c_str(), a.size());
+        }
+        context->ArrayAppend(one, addrs);
+        context->ArrayAppend(r, one);
+    }
+    return statusResult(context, "OK", r);
+}
+
+// nLocalAddresses: "OK" and the addresses of the interfaces that are up,
+// those of loopback interfaces last (P11).
+RexxMethod0(RexxArrayObject, socket_local_addresses)
+{
+    std::vector<Iface> all;
+    int e = 0;
+    if (!listInterfaces(all, e))
+    {
+        return listError(context, e);
+    }
+    RexxArrayObject r = context->NewArray(8);
+    for (int loop = 0; loop < 2; loop++)
+    {
+        for (auto &i : all)
+        {
+            if (i.up && i.loopback == (loop == 1))
+            {
+                for (auto &a : i.addresses)
+                {
+                    context->ArrayAppendString(r, a.c_str(), a.size());
+                }
+            }
+        }
+    }
+    return statusResult(context, "OK", r);
+}
+
+// nLocalHostName: "OK" and this machine's name (gethostname).
+RexxMethod0(RexxArrayObject, socket_local_host_name)
+{
+    char name[256] = "";
+    if (gethostname(name, sizeof(name) - 1) != 0)
+    {
+        return errorResult(context, lastError());
+    }
+    return statusResult(context, "OK", context->String(name));
+}
 
 // The IPv4 outgoing interface, by index (0: the system's choice).
 static int setIf4(sock_t fd, unsigned index)
@@ -8993,7 +9651,7 @@ RexxMethod1(RexxObjectPtr, dtls_free, CSELF, cself)
 }
 
 /*----------------------------------------------------------------------------*/
-/* Waiting on several sockets (Socket~select, readable)                       */
+/* Waiting on several sockets (Network~select, readable)                      */
 /*                                                                            */
 /* nPoll(objects, kinds, mode, timeout): which of the objects are ready, at   */
 /* the system. kinds has a letter for each object, "S" when its CSELF is a    */
@@ -9001,8 +9659,8 @@ RexxMethod1(RexxObjectPtr, dtls_free, CSELF, cself)
 /* connection to accept, a datagram) or "W" (it takes more data). Returns     */
 /* "OK", the indexes of the ready ones and the seconds left; "TIMEOUT";       */
 /* "AGAIN" and the seconds left (no wait is longer than SLICE_MS: see         */
-/* waitSlice); or an error. A Socket's own buffer and what TLS holds are      */
-/* oosockets.cls's to look at: a Socket reported here has something at the    */
+/* waitSlice); or an error. A TCPSocket's own buffer and what TLS holds are   */
+/* oosockets.cls's to look at: a TCPSocket reported here has something at the */
 /* system, which need not be a byte for the program yet (a part of a TLS      */
 /* record, say).                                                              */
 /*                                                                            */
@@ -9293,10 +9951,16 @@ static void RexxEntry oosocketsLoader(RexxThreadContext *)
 static RexxMethodEntry oosockets_methods[] =
 {
     REXX_METHOD(socket_connect,  socket_connect),
+    REXX_METHOD(socket_hostname, socket_hostname),
+    REXX_METHOD(socket_canonname, socket_canonname),
+    REXX_METHOD(socket_interfaces, socket_interfaces),
+    REXX_METHOD(socket_local_addresses, socket_local_addresses),
+    REXX_METHOD(socket_local_host_name, socket_local_host_name),
     REXX_METHOD(socket_connect_more, socket_connect_more),
     REXX_METHOD(socket_tls_more, socket_tls_more),
     REXX_METHOD(socket_adopt,    socket_adopt),
     REXX_METHOD(socket_recv,     socket_recv),
+    REXX_METHOD(socket_peek,     socket_peek),
     REXX_METHOD(socket_send,     socket_send),
     REXX_METHOD(socket_shutdown, socket_shutdown),
     REXX_METHOD(socket_nodelay,  socket_nodelay),
@@ -9307,6 +9971,7 @@ static RexxMethodEntry oosockets_methods[] =
     REXX_METHOD(sock_buffer_size, sock_buffer_size),
     REXX_METHOD(sock_option,     sock_option),
     REXX_METHOD(socket_options,  socket_options),
+    REXX_METHOD(tls_openssl_version, tls_openssl_version),
     REXX_METHOD(socket_resolve,  socket_resolve),
     REXX_METHOD(sockets_poll,    sockets_poll),
     REXX_METHOD(sock_close,      sock_close),
@@ -9322,8 +9987,10 @@ static RexxMethodEntry oosockets_methods[] =
     REXX_METHOD(tls_load_certificates, tls_load_certificates),
     REXX_METHOD(udp_open,        udp_open),
     REXX_METHOD(udp_connect,     udp_connect),
+    REXX_METHOD(udp_disconnect,     udp_disconnect),
     REXX_METHOD(udp_send,        udp_send),
     REXX_METHOD(udp_receive,     udp_receive),
+    REXX_METHOD(udp_peek,        udp_peek),
     REXX_METHOD(udp_available,   udp_available),
     REXX_METHOD(udp_broadcast,   udp_broadcast),
     REXX_METHOD(mcast_group,     mcast_group),
