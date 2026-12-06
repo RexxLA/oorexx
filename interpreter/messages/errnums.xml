@@ -3279,6 +3279,12 @@ Say Enter A, B, or C
 <para>Invalid <emphasis role="italic">format</emphasis> data: <emphasis role="italic">description</emphasis>.</para>
 </listitem>
 </varlistentry>
+<varlistentry>
+<term>942</term>
+<listitem>
+<para>Argument <emphasis role="italic">argument</emphasis> must be omitted when argument <emphasis role="italic">other</emphasis> is "<emphasis role="italic">value</emphasis>".</para>
+</listitem>
+</varlistentry>
 </variablelist>
 </section>
 <section id="ERR89">
@@ -3935,6 +3941,12 @@ Say Enter A, B, or C
 <term>986</term>
 <listitem>
 <para>Method argument <emphasis role="italic">argument</emphasis> must be an error number nn.nnn; found "<emphasis role="italic">value</emphasis>".</para>
+</listitem>
+</varlistentry>
+<varlistentry>
+<term>987</term>
+<listitem>
+<para>Object variable <emphasis role="italic">variable</emphasis> must be an instance of the <emphasis role="italic">class</emphasis> class.</para>
 </listitem>
 </varlistentry>
 </variablelist>

@@ -530,6 +530,7 @@
 #define Rexx_Error_Invalid_argument_options_directive                     88939
 #define Rexx_Error_Invalid_argument_must_not_contain                      88940
 #define Rexx_Error_Invalid_argument_data                                  88941
+#define Rexx_Error_Invalid_argument_omitted_when                          88942
 #define Rexx_Error_Variable_expected                                      89000
 #define Rexx_Error_Variable_expected_USE                                  89001
 #define Rexx_Error_Variable_expected_PARSE                                89002
@@ -636,6 +637,7 @@
 #define Rexx_Error_Incorrect_method_raise_condition_syntax                93984
 #define Rexx_Error_Incorrect_method_variable_name                         93985
 #define Rexx_Error_Incorrect_method_error_number                          93986
+#define Rexx_Error_Incorrect_method_object_variable                       93987
 #define Rexx_Error_No_method                                              97000
 #define Rexx_Error_No_method_name                                         97001
 #define Rexx_Error_No_method_private                                      97002
