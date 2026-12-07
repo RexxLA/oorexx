@@ -170,12 +170,64 @@ struct PeerCheck
 {
     std::string host;            // the name verified (client)
     TrustError trust;            // why the system refused the certificate
+    bool peerIsClient = false;   // this end is the server's: the certificate
+                                 // checked, if it asks for one, is a client's
+    // Once the handshake has ended (peerKept), the certificates the peer
+    // presented in it, each as DER, its own first: for peerCertificate,
+    // also once the connection has failed or is closed.
+    bool peerKept = false;
+    std::vector<std::string> peerDers;
 };
+
+static void sslPeerCertificates(SSL *ssl, std::vector<std::string> &ders);
 
 #ifdef _WIN32
 struct Sch;                      // a Schannel connection (see "Schannel")
 struct SchCred;                  // Schannel's credentials
 #endif
+
+// Lookups (P21): see "Lookups" below.
+// One address a lookup found.
+struct Found
+{
+    int family;
+    int socktype;
+    int protocol;
+    struct sockaddr_storage addr;
+    socklen_type len;
+};
+
+// The question of a lookup.
+struct Question
+{
+    bool reverse = false;              // getnameinfo of sa; else getaddrinfo
+    bool hasHost = false;
+    bool hasPort = false;
+    std::string host;
+    std::string port;
+    int socktype = 0;
+    int protocol = 0;
+    int flags = 0;
+    bool retryPlain = false;           // without AI_ADDRCONFIG if nothing is found with it
+    struct sockaddr_storage sa;
+    socklen_type saLen = 0;
+    int delayMs = 0;                   // the tests': see lookupTestDelay
+};
+
+struct Lookup
+{
+    Question q;
+    // the answer: written by the lookup's thread before done is set, and
+    // only read from then on
+    int rc = 0;                        // getaddrinfo's, or getnameinfo's
+    std::vector<Found> found;
+    std::string canonical;             // with AI_CANONNAME
+    std::string name;                  // reverse
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    std::chrono::steady_clock::time_point doneAt;
+};
 
 struct Sock : PeerCheck
 {
@@ -204,6 +256,11 @@ struct Sock : PeerCheck
     // one (see "MulticastSocket"), and the options it is to send with.
     bool shared = false;
     sock_t helper = BAD_SOCKET;
+    // TCPServerSocket on a name (P15): fd listens on the name's first
+    // address, these on the others (see server_listen). Made before the
+    // Sock is in use and never resized; closed, an entry is BAD_SOCKET.
+    std::vector<sock_t> listeners;
+    size_t nextListener = 0;     // where accept looks first (one accept at a time)
     // UDP: the last peek found its datagram on the helper, so the next
     // receive looks there first and returns that datagram (P6)
     bool peekedHelper = false;
@@ -220,6 +277,14 @@ struct Sock : PeerCheck
     bool filter = false;
     std::vector<std::string> groups;
     // TCP connect in progress (socket_connect, socket_connect_more)
+    bool lookingUp = false;            // the hosts are still being looked up (connectLookups)
+    bool hostList = false;             // several hosts, tried in the order given
+    std::vector<Question> hostQs;      // their lookups, and the local address's
+    std::vector<std::shared_ptr<Lookup> > hostAs;
+    bool hasLocalQ = false;
+    Question localQ;
+    std::shared_ptr<Lookup> localA;
+    std::string localName;
     std::vector<struct sockaddr_storage> addrs;
     std::vector<socklen_type> addrLens;
     size_t nextAddr = 0;
@@ -606,6 +671,43 @@ static int waitSlice(sock_t fd, short events, bool hasDeadline, Clock::time_poin
     return -1;
 }
 
+// As waitSlice, for any number of sockets (a TCPServerSocket on a name's
+// several addresses, P15): 1 when one of them is ready.
+static int waitSliceAll(const std::vector<sock_t> &fds, short events, bool hasDeadline, Clock::time_point deadline,
+                        int *err)
+{
+    int ms = msLeft(hasDeadline, deadline);
+    bool sliced = false;
+    if (ms < 0 || ms > SLICE_MS)
+    {
+        ms = SLICE_MS;
+        sliced = true;
+    }
+    std::vector<struct pollfd> p(fds.size());
+    for (size_t i = 0; i < fds.size(); i++)
+    {
+        p[i].fd = fds[i];
+        p[i].events = events;
+        p[i].revents = 0;
+    }
+    int rc = pollsock(p.data(), (unsigned)p.size(), ms);
+    if (rc > 0)
+    {
+        return 1;
+    }
+    if (rc == 0)
+    {
+        return sliced ? 2 : 0;
+    }
+    int e = lastError();
+    if (interrupted(e))
+    {
+        return 2;
+    }
+    *err = e;
+    return -1;
+}
+
 // Seconds left until the deadline (never negative); -1 without one.
 static double secondsLeft(bool hasDeadline, Clock::time_point deadline)
 {
@@ -615,6 +717,322 @@ static double secondsLeft(bool hasDeadline, Clock::time_point deadline)
     }
     double left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count() / 1000.0;
     return left < 0 ? 0 : left;
+}
+
+/*----------------------------------------------------------------------------*/
+/* Lookups (P21)                                                              */
+/*                                                                            */
+/* getaddrinfo and getnameinfo cannot be limited or interrupted: a name whose */
+/* servers do not answer keeps them for as long as the system's resolver      */
+/* goes on trying (five seconds an attempt on Linux, several attempts), and   */
+/* a HALT is not seen meanwhile (see "HALT"). So a lookup that may ask the    */
+/* network is made in a thread of its own, and the native method that needs   */
+/* its answer waits for it a slice at a time, as for a socket: it answers     */
+/* "LOOKUP" (or "AGAIN") and is called again with the same arguments, and     */
+/* finds the lookup it started in the table below, by its question. A lookup  */
+/* nobody waits for any more (a timeout, a HALT) ends on its own; the same    */
+/* question asked meanwhile joins it. What never asks the network is          */
+/* answered at once, without a thread: an address, or no host at all.         */
+/*----------------------------------------------------------------------------*/
+
+// The lookups under way, and those just answered, by their question.
+static std::mutex lookupsMu;
+static std::map<std::string, std::shared_ptr<Lookup> > lookups;
+static std::atomic<int> lookupThreads{0};
+// More lookups than this at a time are refused (EAI_AGAIN): each has a
+// thread, and the threads of lookups that were given up are still there.
+static const int MAX_LOOKUPS = 64;
+// An answer is good for the same question for this long: a native method
+// that is called again finds the answer of the lookup it waited for (and
+// one that asks twice, as DTLS's, asks the network once); a burst of
+// datagrams sent to a name is one lookup, not a thread for each.
+static const int LOOKUP_KEEP_MS = 1000;
+
+// The question, asked: this is where a lookup waits.
+static void lookupRun(Lookup &l)
+{
+    if (l.q.reverse)
+    {
+        char name[NI_MAXHOST] = "";
+        l.rc = getnameinfo((const struct sockaddr *)&l.q.sa, l.q.saLen, name, sizeof(name), nullptr, 0, NI_NAMEREQD);
+        if (l.rc == 0)
+        {
+            l.name = name;
+        }
+        return;
+    }
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = l.q.socktype;
+    hints.ai_protocol = l.q.protocol;
+    hints.ai_flags = l.q.flags;
+    const char *host = l.q.hasHost ? l.q.host.c_str() : nullptr;
+    const char *port = l.q.hasPort ? l.q.port.c_str() : nullptr;
+    struct addrinfo *list = nullptr;
+    int rc = getaddrinfo(host, port, &hints, &list);
+    if (l.q.retryPlain && (rc == EAI_NONAME || rc == EAI_AGAIN || rc == EAI_FAIL
+#ifdef EAI_ADDRFAMILY
+        || rc == EAI_ADDRFAMILY
+#endif
+       ))
+    {
+        // AI_ADDRCONFIG hides loopback addresses on a machine with no other
+        // address of that family; try again without it.
+        hints.ai_flags = l.q.flags & ~AI_ADDRCONFIG;
+        list = nullptr;
+        int rc2 = getaddrinfo(host, port, &hints, &list);
+        if (rc2 == 0)
+        {
+            rc = 0;
+        }
+    }
+    if (rc == 0)
+    {
+        for (struct addrinfo *ai = list; ai != nullptr; ai = ai->ai_next)
+        {
+            if (ai->ai_addr == nullptr || ai->ai_addrlen > sizeof(struct sockaddr_storage))
+            {
+                continue;
+            }
+            Found f;
+            f.family = ai->ai_family;
+            f.socktype = ai->ai_socktype;
+            f.protocol = ai->ai_protocol;
+            memset(&f.addr, 0, sizeof(f.addr));
+            memcpy(&f.addr, ai->ai_addr, ai->ai_addrlen);
+            f.len = (socklen_type)ai->ai_addrlen;
+            l.found.push_back(f);
+        }
+        if (list != nullptr && list->ai_canonname != nullptr)
+        {
+            l.canonical = list->ai_canonname;
+        }
+        if (list != nullptr)
+        {
+            freeaddrinfo(list);
+        }
+    }
+    l.rc = rc;
+}
+
+static void lookupThread(std::shared_ptr<Lookup> l)
+{
+    if (l->q.delayMs > 0)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(l->q.delayMs));
+    }
+    lookupRun(*l);
+    {
+        std::lock_guard<std::mutex> guard(l->mu);
+        l->done = true;
+        l->doneAt = Clock::now();
+    }
+    l->cv.notify_all();
+    lookupThreads--;
+}
+
+// A lookup's thread may outlive the interpreter that started it (a program
+// that embeds ooRexx and ends it while a lookup that was given up still
+// waits): the library stays in memory from the first thread on.
+static void keepLibraryLoaded()
+{
+    static std::atomic<bool> kept{false};
+    if (kept.exchange(true))
+    {
+        return;
+    }
+#ifdef _WIN32
+    HMODULE h = nullptr;
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                       (LPCSTR)&lookupThreads, &h);
+#else
+    Dl_info info;
+    if (dladdr((void *)&lookupThreads, &info) != 0 && info.dli_fname != nullptr)
+    {
+        dlopen(info.dli_fname, RTLD_NOW | RTLD_NODELETE);
+    }
+#endif
+}
+
+// OOSOCKETS_TEST_LOOKUP_DELAY: for the tests only, the milliseconds a lookup
+// that has a thread waits before it asks, so that a slow lookup can be had
+// on any machine ("localhost" takes no time).
+static int lookupTestDelay()
+{
+    char buf[32] = "";
+#ifdef _WIN32
+    DWORD n = GetEnvironmentVariableA("OOSOCKETS_TEST_LOOKUP_DELAY", buf, sizeof(buf));
+    if (n == 0 || n >= sizeof(buf))
+    {
+        return 0;
+    }
+#else
+    const char *v = getenv("OOSOCKETS_TEST_LOOKUP_DELAY");
+    if (v == nullptr || strlen(v) >= sizeof(buf))
+    {
+        return 0;
+    }
+    strcpy(buf, v);
+#endif
+    int ms = atoi(buf);
+    return ms > 0 && ms <= 60000 ? ms : 0;
+}
+
+// One step of a lookup, SLICE_MS at most (no wait at all if wait is false):
+// 1 answered (out has the answer: rc, found, canonical, name); 2 not yet,
+// to be called again with the same question; 0 the deadline came.
+static int lookupStep(const Question &question, bool wait, bool hasDeadline, Clock::time_point deadline,
+                      std::shared_ptr<Lookup> &out)
+{
+    std::shared_ptr<Lookup> l = std::make_shared<Lookup>();
+    l->q = question;
+    const Question &q = l->q;
+    if (!q.reverse)
+    {
+        // What asks nobody: no host, or an address.
+        if (!q.hasHost)
+        {
+            lookupRun(*l);
+            out = l;
+            return 1;
+        }
+        Lookup n;
+        n.q = q;
+        n.q.flags = (q.flags | AI_NUMERICHOST) & ~(AI_ADDRCONFIG | AI_CANONNAME);
+        n.q.retryPlain = false;
+        lookupRun(n);
+        if (n.rc == 0)
+        {
+            l->rc = 0;
+            l->found = n.found;
+            out = l;
+            return 1;
+        }
+    }
+    l->q.delayMs = lookupTestDelay();
+    std::string key = (q.reverse ? "R" : "A");
+    if (q.reverse)
+    {
+        key += std::to_string(q.delayMs) + ",";
+        key.append((const char *)&q.sa, sizeof(q.sa));
+    }
+    else
+    {
+        key += std::to_string(q.socktype) + "," + std::to_string(q.protocol) + "," + std::to_string(q.flags) + "," +
+               (q.retryPlain ? "1" : "0") + "," + std::to_string(q.delayMs) + "," + q.port + "," +
+               (q.hasPort ? "1" : "0") + "," + q.host;
+    }
+    {
+        std::lock_guard<std::mutex> guard(lookupsMu);
+        Clock::time_point now = Clock::now();
+        for (auto it = lookups.begin(); it != lookups.end(); )
+        {
+            bool stale;
+            {
+                std::lock_guard<std::mutex> g2(it->second->mu);
+                stale = it->second->done && now - it->second->doneAt > std::chrono::milliseconds(LOOKUP_KEEP_MS);
+            }
+            if (stale)
+            {
+                it = lookups.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+        auto at = lookups.find(key);
+        if (at != lookups.end())
+        {
+            l = at->second;
+        }
+        else
+        {
+            if (lookupThreads >= MAX_LOOKUPS)
+            {
+                l->rc = EAI_AGAIN;
+                out = l;
+                return 1;
+            }
+            keepLibraryLoaded();
+            lookupThreads++;
+            bool started = true;
+            try
+            {
+                std::thread(lookupThread, l).detach();
+            }
+            catch (...)
+            {
+                started = false;
+            }
+            if (!started)
+            {
+                // No thread to be had: as before P21, in this one.
+                lookupThreads--;
+                lookupRun(*l);
+                out = l;
+                return 1;
+            }
+            lookups[key] = l;
+        }
+    }
+    bool done;
+    {
+        std::unique_lock<std::mutex> lock(l->mu);
+        if (!l->done && wait)
+        {
+            int ms = msLeft(hasDeadline, deadline);
+            if (ms < 0 || ms > SLICE_MS)
+            {
+                ms = SLICE_MS;
+            }
+            l->cv.wait_for(lock, std::chrono::milliseconds(ms), [&l] { return l->done; });
+        }
+        done = l->done;
+    }
+    if (done)
+    {
+        out = l;                       // it stays in the table: see LOOKUP_KEEP_MS
+        return 1;
+    }
+    if (hasDeadline && Clock::now() >= deadline)
+    {
+        return 0;
+    }
+    return 2;
+}
+
+// The question of a getaddrinfo. host nullptr: none (with AI_PASSIVE, every
+// address).
+static Question addressQuestion(const char *host, const char *port, int socktype, int protocol, int flags,
+                                bool retryPlain = false)
+{
+    Question q;
+    memset(&q.sa, 0, sizeof(q.sa));
+    q.hasHost = host != nullptr;
+    q.host = host != nullptr ? host : "";
+    q.hasPort = port != nullptr;
+    q.port = port != nullptr ? port : "";
+    q.socktype = socktype;
+    q.protocol = protocol;
+    q.flags = flags;
+    q.retryPlain = retryPlain;
+    return q;
+}
+
+// What a function that answers with an error code answers while its lookup
+// is under way (no system's error and no getaddrinfo's is this number).
+static const int LOOKUP_PENDING = -21212121;
+
+// "LOOKUP": the native method is to be called again with the same
+// arguments (and, where it has one, the timeout that is left).
+static RexxArrayObject lookupAgain(RexxMethodContext *context, bool hasDeadline, Clock::time_point deadline)
+{
+    RexxArrayObject r = context->NewArray(2);
+    context->ArrayAppendString(r, "LOOKUP", 6);
+    context->ArrayAppend(r, context->DoubleToObject(secondsLeft(hasDeadline, deadline)));
+    return r;
 }
 
 // An address as text: IPv6 as "::1", IPv4-mapped IPv6 as plain IPv4.
@@ -685,6 +1103,20 @@ static void closeSock(Sock *s, CloseMode mode = CLOSE_NORMAL)
     {
         closesock(s->helper);
         s->helper = BAD_SOCKET;
+    }
+    for (sock_t &l : s->listeners)
+    {
+        if (l != BAD_SOCKET)
+        {
+            // shutdown first, as below: it wakes an accept on Linux
+#ifdef _WIN32
+            shutdown(l, SD_BOTH);
+#else
+            shutdown(l, SHUT_RDWR);
+#endif
+            closesock(l);
+            l = BAD_SOCKET;
+        }
     }
     if (s->fd != BAD_SOCKET && mode == CLOSE_ABORT)
     {
@@ -882,7 +1314,65 @@ struct TlsOutcome
     long verifyResult = X509_V_OK;
     bool handshaking = false;     // the handshake had not finished
     long schStatus = 0;           // Windows: Schannel's status, when it failed
+    bool peerIsClient = false;    // the server's side (PeerCheck)
+    TrustError trust;             // why the system refused the peer's certificate
 };
+
+// What a TLSOptions says, as oosockets.cls hands it over (TLSOptions~settings):
+// an array of [1] the certificates trusted, each as DER (none: the system
+// decides), [2] minVersion, [3] the file with this end's certificate and
+// key ("": none), [4] its password, [5] clientCertificate ("none",
+// "request", "require": a server's).
+struct TlsSettings
+{
+    RexxArrayObject trusted = NULLOBJECT;
+    std::string minVersion = "1.2";
+    std::string file;
+    std::string password;
+    int clientCert = 0;           // 0 none, 1 request, 2 require
+};
+
+static TlsSettings tlsSettings(RexxMethodContext *context, RexxArrayObject a)
+{
+    TlsSettings t;
+    auto text = [&](size_t i)
+    {
+        RexxObjectPtr o = context->ArrayAt(a, i);
+        if (o == NULLOBJECT)
+        {
+            return std::string();
+        }
+        RexxStringObject str = context->ObjectToString(o);
+        return std::string(context->StringData(str), context->StringLength(str));
+    };
+    RexxObjectPtr trusted = context->ArrayAt(a, 1);
+    t.trusted = trusted != NULLOBJECT ? (RexxArrayObject)trusted : context->NewArray(0);
+    t.minVersion = text(2);
+    t.file = text(3);
+    t.password = text(4);
+    std::string mode = text(5);
+    t.clientCert = mode == "require" ? 2 : mode == "request" ? 1 : 0;
+    return t;
+}
+
+#ifdef _WIN32
+// The certificates trusted explicitly, as DER strings (for Schannel).
+static std::vector<std::string> trustedDers(RexxMethodContext *context, RexxArrayObject trusted)
+{
+    std::vector<std::string> ders;
+    size_t count = context->ArrayItems(trusted);
+    for (size_t i = 1; i <= count; i++)
+    {
+        RexxObjectPtr item = context->ArrayAt(trusted, i);
+        if (item != NULLOBJECT)
+        {
+            RexxStringObject der = context->ObjectToString(item);
+            ders.push_back(std::string(context->StringData(der), context->StringLength(der)));
+        }
+    }
+    return ders;
+}
+#endif
 
 // Runs call(ssl) until it succeeds, retrying when OpenSSL wants to read or
 // write, waiting outside the lock (until the deadline, if there is one;
@@ -908,6 +1398,11 @@ static TlsOutcome tlsRun(Sock *s, bool hasDeadline, Clock::time_point deadline, 
             ERR_clear_error();
             s->ioError = 0;
             rc = call(s->ssl);
+            if (!s->peerKept && SSL_is_init_finished(s->ssl))
+            {
+                sslPeerCertificates(s->ssl, s->peerDers);
+                s->peerKept = true;
+            }
             if (rc > 0)
             {
                 out.status = TLS_OK;
@@ -918,6 +1413,8 @@ static TlsOutcome tlsRun(Sock *s, bool hasDeadline, Clock::time_point deadline, 
             out.socketError = s->ioError;
             out.sslError = ERR_peek_last_error();
             out.verifyResult = SSL_get_verify_result(s->ssl);
+            out.peerIsClient = s->peerIsClient;
+            out.trust = s->trust;
             ERR_clear_error();
         }
         if (sslErr == SSL_ERROR_WANT_READ || sslErr == SSL_ERROR_WANT_WRITE)
@@ -1024,6 +1521,11 @@ static std::string sslText(unsigned long e)
 
 static TrustError opensslTrustError(long v);
 static RexxArrayObject trustResult(RexxMethodContext *context, const TrustError &t);
+static void usageOf(TrustError &t, bool client);
+static bool noClientCertificate(const TlsOutcome &o);
+// A server that must have its clients' certificate (clientCertificate
+// "require") and got none.
+static const char *const NO_CLIENT_CERT = "the client sent no certificate";
 #ifdef _WIN32
 static RexxArrayObject secResult(RexxMethodContext *context, SECURITY_STATUS st, const char *prefix,
                                  const char *name = nullptr);
@@ -1048,6 +1550,28 @@ static RexxArrayObject tlsIoResult(RexxMethodContext *context, const TlsOutcome 
             // "ERROR:TLS handshake failed: tlsv1 alert unknown ca" as the
             // description (the handshake of an accepted socket happens on
             // its first read or write).
+            if (o.handshaking && o.peerIsClient)
+            {
+                // ... and what a server found wrong with its client's
+                // certificate (TLSOptions~clientCertificate)
+                if (noClientCertificate(o))
+                {
+                    return errorArray(context, std::string("handshake failed: ") + NO_CLIENT_CERT, "TLS",
+                                      (long long)ERR_GET_REASON(o.sslError), sslText(o.sslError));
+                }
+                TrustError t = o.trust;
+                if (!t.set && o.verifyResult != X509_V_OK && o.verifyResult != X509_V_ERR_APPLICATION_VERIFICATION)
+                {
+                    t = opensslTrustError(o.verifyResult);
+                    usageOf(t, true);
+                }
+                if (t.set)
+                {
+                    t.name = "TLS";
+                    t.text = "handshake failed: " + t.text;
+                    return trustResult(context, t);
+                }
+            }
             if (o.handshaking && o.verifyResult != X509_V_OK && o.verifyResult != X509_V_ERR_APPLICATION_VERIFICATION)
             {
                 TrustError t = opensslTrustError(o.verifyResult);
@@ -1068,6 +1592,22 @@ static const char *CERT_HOST      = "certificate does not match the host name";
 static const char *CERT_UNTRUSTED = "certificate is not trusted";
 static const char *CERT_REVOKED   = "certificate has been revoked";
 static const char *CERT_USAGE     = "certificate is not for a TLS server";
+static const char *CERT_USAGE_CLIENT = "certificate is not for a TLS client";
+// A client's certificate is for a TLS client, or not.
+static void usageOf(TrustError &t, bool client)
+{
+    if (client && t.text == CERT_USAGE)
+    {
+        t.text = CERT_USAGE_CLIENT;
+    }
+}
+
+// OpenSSL's server, which must have a certificate of its client, got none.
+static bool noClientCertificate(const TlsOutcome &o)
+{
+    return o.peerIsClient && o.status == TLS_SSL_ERROR
+           && ERR_GET_REASON(o.sslError) == SSL_R_PEER_DID_NOT_RETURN_A_CERTIFICATE;
+}
 
 static TrustError opensslTrustError(long v)
 {
@@ -1164,8 +1704,9 @@ static SecCertificateRef toApple(X509 *x)
     return c;
 }
 
-// macOS decides, with its SSL policy for the host name.
-static bool systemTrust(const std::vector<X509 *> &chain, const std::string &host, TrustError &why)
+// macOS decides, with its SSL policy for the host name (a server's
+// certificate), or for a client's certificate (client: no name).
+static bool systemTrust(const std::vector<X509 *> &chain, const std::string &host, bool client, TrustError &why)
 {
     CFMutableArrayRef certs = CFArrayCreateMutable(nullptr, 0, &kCFTypeArrayCallBacks);
     for (X509 *x : chain)
@@ -1178,7 +1719,7 @@ static bool systemTrust(const std::vector<X509 *> &chain, const std::string &hos
         }
     }
     CFStringRef h = CFStringCreateWithCString(nullptr, host.c_str(), kCFStringEncodingUTF8);
-    SecPolicyRef policy = SecPolicyCreateSSL(true, h);
+    SecPolicyRef policy = client ? SecPolicyCreateSSL(false, nullptr) : SecPolicyCreateSSL(true, h);
     SecTrustRef trust = nullptr;
     bool ok = false;
     if (SecTrustCreateWithCertificates(certs, policy, &trust) == errSecSuccess)
@@ -1223,6 +1764,8 @@ static bool systemTrust(const std::vector<X509 *> &chain, const std::string &hos
                     why.name = "errSecHostNameMismatch"; why.text = CERT_HOST; break;
                 case errSecNotTrusted:
                     why.name = "errSecNotTrusted"; why.text = CERT_UNTRUSTED; break;
+                case errSecCreateChainFailed:      // no chain to a root (a client's, with only its own: measured)
+                    why.name = "errSecCreateChainFailed"; why.text = CERT_UNTRUSTED; break;
                 case errSecCertificateRevoked:
                     why.name = "errSecCertificateRevoked"; why.text = CERT_REVOKED; break;
                 case errSecInvalidExtendedKeyUsage:
@@ -1258,6 +1801,7 @@ static bool systemTrust(const std::vector<X509 *> &chain, const std::string &hos
     CFRelease(policy);
     CFRelease(h);
     CFRelease(certs);
+    usageOf(why, client);
     return ok;
 }
 
@@ -1366,12 +1910,14 @@ static bool certHasAddress(PCCERT_CONTEXT leaf, const std::string &host)
 // Windows decides: the chain it builds for the server's certificate (with
 // the others the server sent, in extra), and its SSL policy for the host
 // name. engine: nullptr, the system's roots; or one whose only anchors are
-// the certificates trusted explicitly (Schannel's explicit trust).
+// the certificates trusted explicitly (Schannel's explicit trust). client:
+// the certificate is a client's (a server asked for it): no name to check.
 static bool windowsTrust(PCCERT_CONTEXT leaf, HCERTSTORE extra, HCERTCHAINENGINE engine,
-                         const std::string &host, TrustError &why)
+                         const std::string &host, bool client, TrustError &why)
 {
     char serverAuth[] = szOID_PKIX_KP_SERVER_AUTH;
-    char *usage[] = { serverAuth };
+    char clientAuth[] = szOID_PKIX_KP_CLIENT_AUTH;
+    char *usage[] = { client ? clientAuth : serverAuth };
     CERT_CHAIN_PARA para;
     memset(&para, 0, sizeof(para));
     para.cbSize = sizeof(para);
@@ -1380,7 +1926,7 @@ static bool windowsTrust(PCCERT_CONTEXT leaf, HCERTSTORE extra, HCERTCHAINENGINE
     para.RequestedUsage.Usage.rgpszUsageIdentifier = usage;
     PCCERT_CHAIN_CONTEXT ctx = nullptr;
     bool ok = false;
-    bool address = isAddress(host);
+    bool address = !client && isAddress(host);
     if (!CertGetCertificateChain(engine, leaf, nullptr, extra, &para, 0, nullptr, &ctx))
     {
         windowsTrustError(GetLastError(), why);
@@ -1393,8 +1939,8 @@ static bool windowsTrust(PCCERT_CONTEXT leaf, HCERTSTORE extra, HCERTCHAINENGINE
         SSL_EXTRA_CERT_CHAIN_POLICY_PARA sslPara;
         memset(&sslPara, 0, sizeof(sslPara));
         sslPara.cbSize = sizeof(sslPara);
-        sslPara.dwAuthType = AUTHTYPE_SERVER;
-        sslPara.pwszServerName = &whost[0];
+        sslPara.dwAuthType = client ? AUTHTYPE_CLIENT : AUTHTYPE_SERVER;
+        sslPara.pwszServerName = client ? nullptr : &whost[0];
         if (address)
         {
             sslPara.fdwChecks = SECURITY_FLAG_IGNORE_CERT_CN_INVALID;   // checked below
@@ -1424,11 +1970,12 @@ static bool windowsTrust(PCCERT_CONTEXT leaf, HCERTSTORE extra, HCERTCHAINENGINE
         }
         CertFreeCertificateChain(ctx);
     }
+    usageOf(why, client);
     return ok;
 }
 
 // OpenSSL's handshake, Windows deciding: its chain, as Windows' certificates.
-static bool systemTrust(const std::vector<X509 *> &chain, const std::string &host, TrustError &why)
+static bool systemTrust(const std::vector<X509 *> &chain, const std::string &host, bool client, TrustError &why)
 {
     PCCERT_CONTEXT leaf = toWindows(chain[0]);
     if (leaf == nullptr)
@@ -1446,7 +1993,7 @@ static bool systemTrust(const std::vector<X509 *> &chain, const std::string &hos
             CertFreeCertificateContext(c);
         }
     }
-    bool ok = windowsTrust(leaf, extra, nullptr, host, why);
+    bool ok = windowsTrust(leaf, extra, nullptr, host, client, why);
     CertCloseStore(extra, 0);
     CertFreeCertificateContext(leaf);
     return ok;
@@ -1480,11 +2027,11 @@ static int systemVerify(X509_STORE_CTX *store, void *)
     {
         s->trust.set = true;
         s->trust.name = "X509_V_ERR";
-        s->trust.text = "the server sent no certificate";
+        s->trust.text = s->peerIsClient ? NO_CLIENT_CERT : "the server sent no certificate";
         X509_STORE_CTX_set_error(store, X509_V_ERR_APPLICATION_VERIFICATION);
         return 0;
     }
-    if (!systemTrust(chain, s->host, s->trust))
+    if (!systemTrust(chain, s->host, s->peerIsClient, s->trust))
     {
         X509_STORE_CTX_set_error(store, X509_V_ERR_APPLICATION_VERIFICATION);
         return 0;
@@ -1698,6 +2245,11 @@ static RexxArrayObject handshakeFailure(RexxMethodContext *context, PeerCheck *s
     {
         return errorArray(context, "the peer closed the connection during the handshake", "EOF", 0);
     }
+    if (noClientCertificate(o))
+    {
+        return errorArray(context, NO_CLIENT_CERT, "SSL_ERROR_SSL", (long long)ERR_GET_REASON(o.sslError),
+                          sslText(o.sslError));
+    }
     if (s->trust.set)
     {
         return trustResult(context, s->trust);
@@ -1710,7 +2262,9 @@ static RexxArrayObject handshakeFailure(RexxMethodContext *context, PeerCheck *s
 #endif
     if (o.verifyResult != X509_V_OK)
     {
-        return trustResult(context, opensslTrustError(o.verifyResult));
+        TrustError t = opensslTrustError(o.verifyResult);
+        usageOf(t, s->peerIsClient);
+        return trustResult(context, t);
     }
     return errorArray(context, "handshake failed: " + sslReason(o.sslError), "SSL_ERROR_SSL",
                       (long long)ERR_GET_REASON(o.sslError), sslText(o.sslError));
@@ -1805,9 +2359,15 @@ static bool dtlsClientBySchannel()
 struct SchCred
 {
     CredHandle h;
+    // A server's: whether it asks its clients for a certificate (0 no, 1 it
+    // asks, 2 it must have one), and the certificates trusted explicitly.
+    int clientCert = 0;
+    std::vector<std::string> trusted;
     SchCred(const CredHandle &c) : h(c) { }
     ~SchCred() { FreeCredentialsHandle(&h); }
 };
+
+struct WinIdentity;                    // a certificate and its key (see "certificate files, read by Windows")
 
 struct Sch
 {
@@ -1818,7 +2378,10 @@ struct Sch
     bool haveCtx = false;
     std::wstring target;               // the server's name (SNI); empty for an address
     std::vector<std::string> trusted;  // DER; empty: the system decides
-    bool checked = false;              // the server's certificate has been checked
+    int clientCert = 0;                // the server: as SchCred's
+    std::shared_ptr<WinIdentity> identity;   // the client's own certificate, its key kept
+                                       // until the handshake is over
+    bool checked = false;              // the peer's certificate has been checked
     bool done = false;                 // the handshake has finished
     bool needMore = false;             // in holds part of a record: read more
     bool postHandshake = false;        // TLS 1.3: a message after the handshake goes to ISC
@@ -1846,6 +2409,8 @@ struct Sch
     Sch() { memset(&sizes, 0, sizeof(sizes)); }
 };
 
+static void schPeerCertificates(Sch *c, std::vector<std::string> &ders);
+
 static void schFree(Sch *c)
 {
     if (c == nullptr)
@@ -1865,6 +2430,12 @@ static const DWORD SCH_CLIENT_FLAGS = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_D
 static const DWORD SCH_DTLS_FLAGS = (SCH_CLIENT_FLAGS & ~(DWORD)ISC_REQ_STREAM) | ISC_REQ_DATAGRAM;
 static const DWORD SCH_SERVER_FLAGS = ASC_REQ_SEQUENCE_DETECT | ASC_REQ_REPLAY_DETECT | ASC_REQ_CONFIDENTIALITY |
     ASC_REQ_EXTENDED_ERROR | ASC_REQ_ALLOCATE_MEMORY | ASC_REQ_STREAM;
+
+// A server's flags: one that asks its clients for a certificate says so.
+static DWORD schServerFlags(const Sch *c)
+{
+    return SCH_SERVER_FLAGS | (c->clientCert > 0 ? ASC_REQ_MUTUAL_AUTH : 0);
+}
 
 static const DWORD SCH_EVERY_PROTOCOL = SP_PROT_TLS1_0 | SP_PROT_TLS1_1 | SP_PROT_TLS1_2 | SP_PROT_TLS1_3 |
     SP_PROT_SSL3 | SP_PROT_SSL2 | SP_PROT_DTLS1_0 | SP_PROT_DTLS1_2;
@@ -1998,23 +2569,21 @@ static std::string narrow(const wchar_t *w)
     return buf;
 }
 
-// The client's credentials: TLS 1.2 and 1.3 (or only 1.3), no certificate
-// of our own, the server's validated by hand.
-static SECURITY_STATUS schClientCredentials(Sch *c, bool only13)
-{
-    return schCredentials(SECPKG_CRED_OUTBOUND,
-                          SCH_USE_STRONG_CRYPTO | SCH_CRED_NO_DEFAULT_CREDS | SCH_CRED_MANUAL_CRED_VALIDATION,
-                          SP_PROT_TLS1_3_CLIENT | (only13 ? 0 : SP_PROT_TLS1_2_CLIENT), nullptr, c->cred);
-}
+// The client's credentials, for the protocols enabled: the server's
+// certificate validated by hand; the client's own (t.file), if it has one,
+// for a server that asks for it. Not SEC_E_OK, and why if the certificate's
+// file is the reason. (Defined after "certificate files, read by Windows".)
+static SECURITY_STATUS schClientCredentials(Sch *c, DWORD enabled, bool legacyOnly, const TlsSettings &t,
+                                            std::string &why);
 
-// What the server's certificate is to be checked with: the system, or the
+// What the peer's certificate is to be checked with: the system, or the
 // certificates trusted explicitly (only those, as anchors and as the
-// server's own certificate itself, and the host name).
+// peer's own certificate itself), and the host name (a server's).
 static bool schTrust(PeerCheck *s, Sch *c, PCCERT_CONTEXT leaf)
 {
     if (c->trusted.empty())
     {
-        return windowsTrust(leaf, leaf->hCertStore, nullptr, s->host, s->trust);
+        return windowsTrust(leaf, leaf->hCertStore, nullptr, s->host, s->peerIsClient, s->trust);
     }
     HCERTSTORE anchors = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, nullptr);
     HCERTSTORE extra = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, nullptr);
@@ -2048,7 +2617,7 @@ static bool schTrust(PeerCheck *s, Sch *c, PCCERT_CONTEXT leaf)
     }
     else
     {
-        ok = windowsTrust(leaf, extra, engine, s->host, s->trust);
+        ok = windowsTrust(leaf, extra, engine, s->host, s->peerIsClient, s->trust);
         CertFreeCertificateChainEngine(engine);
     }
     CertCloseStore(extra, 0);
@@ -2089,7 +2658,7 @@ static std::string schControl(Sch *c, void *token, unsigned long size)
     TimeStamp expiry;
     if (c->server)
     {
-        AcceptSecurityContext(&c->cred->h, &c->ctx, nullptr, SCH_SERVER_FLAGS, 0, nullptr, &od, &attrs, &expiry);
+        AcceptSecurityContext(&c->cred->h, &c->ctx, nullptr, schServerFlags(c), 0, nullptr, &od, &attrs, &expiry);
     }
     else
     {
@@ -2211,7 +2780,7 @@ static SECURITY_STATUS schInitialize(Sch *c, std::string &tok)
     TimeStamp expiry;
     SEC_WCHAR *target = c->target.empty() ? nullptr : &c->target[0];
     SECURITY_STATUS st = c->server
-        ? AcceptSecurityContext(&c->cred->h, first ? nullptr : &c->ctx, &ind, SCH_SERVER_FLAGS, 0,
+        ? AcceptSecurityContext(&c->cred->h, first ? nullptr : &c->ctx, &ind, schServerFlags(c), 0,
                                 &c->ctx, &outd, &attrs, &expiry)
         : InitializeSecurityContextW(&c->cred->h, first ? nullptr : &c->ctx, target, SCH_CLIENT_FLAGS,
                                      0, 0, first ? nullptr : &ind, 0, &c->ctx, &outd, &attrs, &expiry);
@@ -2369,10 +2938,47 @@ static SchWant schHandshake(Sock *s, Sch *c, SchOutcome &o)
                 continue;
             }
         }
+        if (!c->checked && c->server && c->clientCert > 0 && st == SEC_E_OK)
+        {
+            // A server that asked its client for a certificate: is it
+            // good? (By hand, as the client does: the certificates trusted
+            // explicitly, or Windows' roots.) None is an error only for a
+            // server that must have one.
+            c->checked = true;
+            PCCERT_CONTEXT leaf = nullptr;
+            if (QueryContextAttributesW(&c->ctx, SECPKG_ATTR_REMOTE_CERT_CONTEXT, &leaf) == SEC_E_OK
+                && leaf != nullptr)
+            {
+                bool ok = schTrust(s, c, leaf);
+                CertFreeCertificateContext(leaf);
+                if (!ok)
+                {
+                    c->out += schAlert(c, alertFor(s->trust));
+                    c->failed = SEC_E_CERT_UNKNOWN;
+                    continue;
+                }
+            }
+            else if (c->clientCert == 2)
+            {
+                s->trust.set = true;
+                s->trust.name = "SEC_E_NO_CREDENTIALS";
+                s->trust.code = (long long)(DWORD)SEC_E_NO_CREDENTIALS;
+                s->trust.text = NO_CLIENT_CERT;
+                // certificate_required (116) is TLS 1.3's; before it, and
+                // if Schannel does not make that one, handshake_failure
+                std::string alert = schAlert(c, 116);
+                c->out += alert.empty() ? schAlert(c, 40) : alert;
+                c->failed = SEC_E_NO_CREDENTIALS;
+                continue;
+            }
+        }
         c->out += tok;
         if (st == SEC_E_OK)
         {
             QueryContextAttributesW(&c->ctx, SECPKG_ATTR_STREAM_SIZES, &c->sizes);
+            c->identity.reset();              // the client's key is not needed any more
+            schPeerCertificates(c, s->peerDers);
+            s->peerKept = true;
             c->done = true;                   // what is left in in is the server's data
         }
     }
@@ -2609,12 +3215,22 @@ static RexxArrayObject notTlsResult(RexxMethodContext *context, SECURITY_STATUS 
                       secText(st), "TLS");
 }
 
-// The result of a read or write that failed on an established connection.
-static RexxArrayObject schIoResult(RexxMethodContext *context, const SchOutcome &o)
+// The result of a read or write that failed on an established connection
+// (or in the handshake an accepted connection makes then: its client's
+// certificate refused is "ERROR:TLS handshake failed: certificate is not
+// trusted", as OpenSSL's).
+static RexxArrayObject schIoResult(RexxMethodContext *context, Sock *s, const SchOutcome &o)
 {
     if (o.status == TLS_SSL_ERROR && o.notTls)
     {
         return notTlsResult(context, o.sec, "TLS");
+    }
+    if (o.status == TLS_SSL_ERROR && o.handshaking && s->peerIsClient && s->trust.set)
+    {
+        TrustError t = s->trust;
+        t.name = "TLS";
+        t.text = "handshake failed: " + t.text;
+        return trustResult(context, t);
     }
     switch (o.status)
     {
@@ -2657,29 +3273,26 @@ static RexxArrayObject schHandshakeStep(RexxMethodContext *context, Sock *s, dou
 
 // TCPSocket~startTLS and TLSSocket with Schannel: the client's handshake.
 static RexxArrayObject schStartClient(RexxMethodContext *context, Sock *s, const char *host,
-                                      RexxArrayObject trusted, const char *minVersion, double timeout)
+                                      const TlsSettings &t, double timeout)
 {
     Sch *c = new Sch();
-    SECURITY_STATUS st = schClientCredentials(c, strcmp(minVersion, "1.3") == 0);
+    std::string why;
+    SECURITY_STATUS st = schClientCredentials(c, SP_PROT_TLS1_3_CLIENT | (t.minVersion == "1.3" ? 0 : SP_PROT_TLS1_2_CLIENT),
+                                              false, t, why);
     if (st != SEC_E_OK)
     {
         schFree(c);
+        if (!why.empty())
+        {
+            return errorArray(context, why, "", 0);
+        }
         return secResult(context, st, "cannot start TLS: ");
     }
     if (!isAddress(host))
     {
         c->target = wide(host);                 // SNI, for a name
     }
-    size_t count = context->ArrayItems(trusted);
-    for (size_t i = 1; i <= count; i++)
-    {
-        RexxObjectPtr item = context->ArrayAt(trusted, i);
-        if (item != NULLOBJECT)
-        {
-            RexxStringObject der = context->ObjectToString(item);
-            c->trusted.push_back(std::string(context->StringData(der), context->StringLength(der)));
-        }
-    }
+    c->trusted = trustedDers(context, t.trusted);
     {
         // Checked again under the lock: two startTLS at once (which
         // oosockets.cls's guarded methods prevent) cannot both start.
@@ -2691,10 +3304,34 @@ static RexxArrayObject schStartClient(RexxMethodContext *context, Sock *s, const
         }
         s->host = host;
         s->trust = TrustError();
+        s->peerIsClient = false;
         s->sch = c;
         setBlocking(s->fd, false);
     }
     return schHandshakeStep(context, s, timeout);
+}
+
+// The certificates the peer presented, each as DER, its own first (none
+// if it presented none): what Schannel kept of them.
+static void schPeerCertificates(Sch *c, std::vector<std::string> &ders)
+{
+    PCCERT_CONTEXT leaf = nullptr;
+    if (!c->haveCtx || QueryContextAttributesW(&c->ctx, SECPKG_ATTR_REMOTE_CERT_CONTEXT, &leaf) != SEC_E_OK
+        || leaf == nullptr)
+    {
+        return;
+    }
+    ders.push_back(std::string((const char *)leaf->pbCertEncoded, leaf->cbCertEncoded));
+    PCCERT_CONTEXT x = nullptr;
+    while (leaf->hCertStore != nullptr && (x = CertEnumCertificatesInStore(leaf->hCertStore, x)) != nullptr)
+    {
+        std::string der((const char *)x->pbCertEncoded, x->cbCertEncoded);
+        if (std::find(ders.begin(), ders.end(), der) == ders.end())
+        {
+            ders.push_back(der);
+        }
+    }
+    CertFreeCertificateContext(leaf);
 }
 
 static RexxArrayObject schRecvResult(RexxMethodContext *context, Sock *s, size_t max, double timeout, bool peek)
@@ -2712,7 +3349,7 @@ static RexxArrayObject schRecvResult(RexxMethodContext *context, Sock *s, size_t
     {
         return statusResult(context, "AGAIN", context->DoubleToObject(secondsLeft(hasDeadline, deadline)));
     }
-    return schIoResult(context, o);
+    return schIoResult(context, s, o);
 }
 
 static RexxArrayObject schSendResult(RexxMethodContext *context, Sock *s, const char *p, size_t left, double timeout)
@@ -2735,7 +3372,7 @@ static RexxArrayObject schSendResult(RexxMethodContext *context, Sock *s, const 
         }
         if (o.status != TLS_OK)
         {
-            return schIoResult(context, o);
+            return schIoResult(context, s, o);
         }
         if (left == 0)
         {
@@ -3536,30 +4173,68 @@ static bool winIdentity(const std::string &data, const char *password, bool pers
     return attachKey(id, pkcs8, keyBlock->label == "ENCRYPTED PRIVATE KEY" ? pw.c_str() : nullptr, persist, why);
 }
 
-// A server's credentials, from the certificate and key in file (PKCS#12
-// with its password, or PEM with both), read by Windows.
-static bool schServerCredentials(const char *file, const char *password, const char *minVersion,
+// A server's credentials, from the certificate and key in its file (PKCS#12
+// with its password, or PEM with both), read by Windows. One that asks its
+// clients for a certificate validates it by hand (schHandshake), with the
+// certificates trusted explicitly or Windows' roots.
+static bool schServerCredentials(RexxMethodContext *context, const TlsSettings &t,
                                  std::shared_ptr<SchCred> &out, std::string &why)
 {
     std::string data;
-    if (!readFile(file, data, why))
+    if (!readFile(t.file.c_str(), data, why))
     {
         return false;
     }
     WinIdentity id;
-    if (!winIdentity(data, password, true, id, why))
+    if (!winIdentity(data, t.password.c_str(), true, id, why))
     {
         return false;
     }
-    DWORD enabled = SP_PROT_TLS1_3_SERVER | (strcmp(minVersion, "1.3") == 0 ? 0 : SP_PROT_TLS1_2_SERVER);
-    SECURITY_STATUS st = schCredentials(SECPKG_CRED_INBOUND, SCH_USE_STRONG_CRYPTO | SCH_CRED_DISABLE_RECONNECTS,
-                                        enabled, id.cert, out);
+    DWORD enabled = SP_PROT_TLS1_3_SERVER | (t.minVersion == "1.3" ? 0 : SP_PROT_TLS1_2_SERVER);
+    DWORD flags = SCH_USE_STRONG_CRYPTO | SCH_CRED_DISABLE_RECONNECTS;
+    if (t.clientCert > 0)
+    {
+        flags |= SCH_CRED_MANUAL_CRED_VALIDATION;
+    }
+    SECURITY_STATUS st = schCredentials(SECPKG_CRED_INBOUND, flags, enabled, id.cert, out);
     if (st != SEC_E_OK)
     {
         why = "Schannel cannot use it: " + secText(st);
         return false;
     }
+    out->clientCert = t.clientCert;
+    if (t.clientCert > 0)
+    {
+        out->trusted = trustedDers(context, t.trusted);
+    }
     return true;                       // the key is deleted with id
+}
+
+static SECURITY_STATUS schClientCredentials(Sch *c, DWORD enabled, bool legacyOnly, const TlsSettings &t,
+                                            std::string &why)
+{
+    DWORD flags = SCH_USE_STRONG_CRYPTO | SCH_CRED_NO_DEFAULT_CREDS | SCH_CRED_MANUAL_CRED_VALIDATION;
+    if (t.file.empty())
+    {
+        return schCredentials(SECPKG_CRED_OUTBOUND, flags, enabled, nullptr, c->cred, legacyOnly);
+    }
+    // The client's own certificate: its key under our name, as a server's,
+    // until the handshake is over (Schannel signs with it there).
+    std::string data;
+    std::shared_ptr<WinIdentity> id = std::make_shared<WinIdentity>();
+    if (!readFile(t.file.c_str(), data, why) || !winIdentity(data, t.password.c_str(), true, *id, why))
+    {
+        why = "cannot use " + t.file + ": " + why;
+        return SEC_E_NO_CREDENTIALS;
+    }
+    SECURITY_STATUS st = schCredentials(SECPKG_CRED_OUTBOUND, flags, enabled, id->cert, c->cred, legacyOnly);
+    if (st != SEC_E_OK)
+    {
+        why = "cannot use " + t.file + ": Schannel cannot use it: " + secText(st);
+        return st;
+    }
+    c->identity = id;
+    return st;
 }
 
 // TLSOptions~certificate's check, by Windows: the file has a certificate and
@@ -3577,6 +4252,8 @@ static Sch *schServer(const std::shared_ptr<SchCred> &cred)
     Sch *c = new Sch();
     c->server = true;
     c->cred = cred;
+    c->clientCert = cred->clientCert;
+    c->trusted = cred->trusted;
     return c;
 }
 
@@ -3598,7 +4275,7 @@ static bool isTls(Sock *s)
 // Puts the Sock in TLS: a new SSL over our BIO. False (and ctx freed) if
 // TLS has started on it meanwhile: two startTLS at once, which oosockets.cls's
 // guarded methods prevent, cannot both attach (checked under the lock).
-static bool attachSsl(Sock *s, SSL_CTX *ctx)
+static bool attachSsl(Sock *s, SSL_CTX *ctx, bool server)
 {
     std::lock_guard<std::mutex> guard(s->mu);
 #ifdef _WIN32
@@ -3619,21 +4296,16 @@ static bool attachSsl(Sock *s, SSL_CTX *ctx)
     BIO_set_data(bio, s);
     SSL_set_bio(s->ssl, bio, bio);
     SSL_set_app_data(s->ssl, static_cast<PeerCheck *>(s));
+    s->peerIsClient = server;
     setBlocking(s->fd, false);
     return true;
 }
 
-// A client's context: trusted, an array of DER certificates (only these,
-// and the host name: OpenSSL decides); empty, the system decides.
-static SSL_CTX *clientContext(RexxMethodContext *context, const SSL_METHOD *method, int minProto,
-                              RexxArrayObject trusted)
+// Whose certificates a context takes: trusted, an array of DER certificates
+// (only these, and for a server's the host name: OpenSSL decides); empty,
+// the system decides.
+static void setTrust(RexxMethodContext *context, SSL_CTX *ctx, RexxArrayObject trusted)
 {
-    SSL_CTX *ctx = SSL_CTX_new(method);
-    SSL_CTX_set_min_proto_version(ctx, minProto);
-#ifdef SSL_OP_IGNORE_UNEXPECTED_EOF
-    SSL_CTX_set_options(ctx, SSL_OP_IGNORE_UNEXPECTED_EOF);
-#endif
-    SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
     size_t count = context->ArrayItems(trusted);
     if (count > 0)
     {
@@ -3666,8 +4338,30 @@ static SSL_CTX *clientContext(RexxMethodContext *context, const SSL_METHOD *meth
         SSL_CTX_set_default_verify_paths(ctx);
 #endif
     }
-    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+}
 
+static bool useIdentity(SSL_CTX *ctx, const char *file, const char *password, std::string &why);
+
+// A client's context: the server's certificate is checked (setTrust), and
+// the client's own (TLSOptions~certificate), if it has one, is there for a
+// server that asks for it; nullptr and why if that one cannot be used.
+static SSL_CTX *clientContext(RexxMethodContext *context, const SSL_METHOD *method, int minProto,
+                              const TlsSettings &t, std::string &why)
+{
+    SSL_CTX *ctx = SSL_CTX_new(method);
+    SSL_CTX_set_min_proto_version(ctx, minProto);
+#ifdef SSL_OP_IGNORE_UNEXPECTED_EOF
+    SSL_CTX_set_options(ctx, SSL_OP_IGNORE_UNEXPECTED_EOF);
+#endif
+    SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+    setTrust(context, ctx, t.trusted);
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+    if (!t.file.empty() && !useIdentity(ctx, t.file.c_str(), t.password.c_str(), why))
+    {
+        why = "cannot use " + t.file + ": " + why;
+        SSL_CTX_free(ctx);
+        return nullptr;
+    }
     return ctx;
 }
 
@@ -3685,12 +4379,13 @@ static void setPeerName(SSL *ssl, const std::string &h)
     }
 }
 
-// nStartTLS(host, trusted, minVersion, timeout): the client's handshake.
-// trusted: an array of DER certificates; empty, the system decides.
-// "OK"; "TIMEOUT"; or "ERROR", text, name, number.
-RexxMethod5(RexxArrayObject, socket_starttls, CSELF, cself, CSTRING, host, RexxArrayObject, trusted,
-            CSTRING, minVersion, double, timeout)
+// nStartTLS(host, settings, timeout): the client's handshake. settings:
+// TLSOptions~settings (see TlsSettings). "OK"; "TIMEOUT"; or "ERROR", text,
+// name, number.
+RexxMethod4(RexxArrayObject, socket_starttls, CSELF, cself, CSTRING, host, RexxArrayObject, settings,
+            double, timeout)
 {
+    TlsSettings t = tlsSettings(context, settings);
     Sock *s = (Sock *)cself;
     if (s == nullptr || s->fd == BAD_SOCKET)
     {
@@ -3703,15 +4398,20 @@ RexxMethod5(RexxArrayObject, socket_starttls, CSELF, cself, CSTRING, host, RexxA
 #ifdef _WIN32
     if (useSchannel())
     {
-        return schStartClient(context, s, host, trusted, minVersion, timeout);
+        return schStartClient(context, s, host, t, timeout);
     }
 #endif
     if (!opensslHere())
     {
         return opensslMissing(context);
     }
-    SSL_CTX *ctx = clientContext(context, TLS_client_method(), minVersionOf(minVersion), trusted);
-    if (!attachSsl(s, ctx))
+    std::string why;
+    SSL_CTX *ctx = clientContext(context, TLS_client_method(), minVersionOf(t.minVersion.c_str()), t, why);
+    if (ctx == nullptr)
+    {
+        return errorArray(context, why, "", 0);
+    }
+    if (!attachSsl(s, ctx, false))
     {
         return errorArray(context, "TLS has already started on this connection", "", 0);
     }
@@ -3742,10 +4442,9 @@ RexxMethod2(RexxArrayObject, socket_tls_more, CSELF, cself, double, timeout)
     return handshakeStep(context, s, timeout);
 }
 
-// A server's TLS context, with the certificate and key in file (PKCS#12
-// with its password, or PEM with both); nullptr and why if it cannot be.
-static SSL_CTX *serverContext(const char *file, const char *password, const SSL_METHOD *method, int minProto,
-                              std::string &why)
+// Gives a context this end's certificate and key, in file (PKCS#12 with
+// its password, or PEM with both); false and why if they cannot be used.
+static bool useIdentity(SSL_CTX *ctx, const char *file, const char *password, std::string &why)
 {
     std::string data;
     std::vector<X509 *> certs;
@@ -3756,7 +4455,7 @@ static SSL_CTX *serverContext(const char *file, const char *password, const SSL_
         {
             X509_free(x);
         }
-        return nullptr;
+        return false;
     }
     if (key == nullptr)
     {
@@ -3765,17 +4464,8 @@ static SSL_CTX *serverContext(const char *file, const char *password, const SSL_
             X509_free(x);
         }
         why = "no private key in the file";
-        return nullptr;
+        return false;
     }
-    SSL_CTX *ctx = SSL_CTX_new(method);
-    SSL_CTX_set_min_proto_version(ctx, minProto);
-#ifdef SSL_OP_IGNORE_UNEXPECTED_EOF
-    SSL_CTX_set_options(ctx, SSL_OP_IGNORE_UNEXPECTED_EOF);
-#endif
-    SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
-    // No session resumption here, so no TLS 1.3 tickets: a client that
-    // never reads them would close with a reset.
-    SSL_CTX_set_num_tickets(ctx, 0);
     ERR_clear_error();
     bool ok = SSL_CTX_use_certificate(ctx, certs[0]) == 1 && SSL_CTX_use_PrivateKey(ctx, key) == 1
               && SSL_CTX_check_private_key(ctx) == 1;
@@ -3793,11 +4483,41 @@ static SSL_CTX *serverContext(const char *file, const char *password, const SSL_
     EVP_PKEY_free(key);
     if (!ok)
     {
-        SSL_CTX_free(ctx);
         why = ERR_GET_REASON(e) == X509_R_KEY_VALUES_MISMATCH
               ? "the private key is not the certificate's"
               : sslReason(e);
+        return false;
+    }
+    return true;
+}
+
+// A server's TLS context, with its certificate and key (t.file); and, if it
+// asks its clients for a certificate (t.clientCert), whose it takes
+// (setTrust). nullptr and why if it cannot be.
+static SSL_CTX *serverContext(RexxMethodContext *context, const TlsSettings &t, const SSL_METHOD *method,
+                              int minProto, std::string &why)
+{
+    SSL_CTX *ctx = SSL_CTX_new(method);
+    SSL_CTX_set_min_proto_version(ctx, minProto);
+#ifdef SSL_OP_IGNORE_UNEXPECTED_EOF
+    SSL_CTX_set_options(ctx, SSL_OP_IGNORE_UNEXPECTED_EOF);
+#endif
+    SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+    // No session resumption here, so no TLS 1.3 tickets: a client that
+    // never reads them would close with a reset.
+    SSL_CTX_set_num_tickets(ctx, 0);
+    // (OpenSSL wants one of a server that checks its clients' certificates,
+    // for a client that offers a TLS 1.2 session again.)
+    SSL_CTX_set_session_id_context(ctx, (const unsigned char *)"oosockets", 9);
+    if (!useIdentity(ctx, t.file.c_str(), t.password.c_str(), why))
+    {
+        SSL_CTX_free(ctx);
         return nullptr;
+    }
+    if (t.clientCert > 0)
+    {
+        setTrust(context, ctx, t.trusted);
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | (t.clientCert == 2 ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0), nullptr);
     }
     return ctx;
 }
@@ -3823,20 +4543,22 @@ RexxMethod2(RexxArrayObject, tls_check_identity, CSTRING, file, CSTRING, passwor
         return opensslMissing(context);
     }
     std::string why;
-    SSL_CTX *ctx = serverContext(file, password, TLS_server_method(), TLS1_2_VERSION, why);
-    if (ctx == nullptr)
+    SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+    bool ok = useIdentity(ctx, file, password, why);
+    SSL_CTX_free(ctx);
+    if (!ok)
     {
         return errorArray(context, why, "", 0);
     }
-    SSL_CTX_free(ctx);
     return statusResult(context, "OK");
 }
 
-// nStartTLSServer(file, password, minVersion, timeout): the server's
-// handshake on a connected socket (STARTTLS, server side), now.
-RexxMethod5(RexxArrayObject, socket_starttls_server, CSELF, cself, CSTRING, file,
-            CSTRING, password, CSTRING, minVersion, double, timeout)
+// nStartTLSServer(settings, timeout): the server's handshake on a
+// connected socket (STARTTLS, server side), now. settings: TLSOptions~settings.
+RexxMethod3(RexxArrayObject, socket_starttls_server, CSELF, cself, RexxArrayObject, settings, double, timeout)
 {
+    TlsSettings t = tlsSettings(context, settings);
+    const char *file = t.file.c_str();
     Sock *s = (Sock *)cself;
     if (s == nullptr || s->fd == BAD_SOCKET)
     {
@@ -3851,7 +4573,7 @@ RexxMethod5(RexxArrayObject, socket_starttls_server, CSELF, cself, CSTRING, file
     if (useSchannel())
     {
         std::shared_ptr<SchCred> cred;
-        if (!schServerCredentials(file, password, minVersion, cred, why))
+        if (!schServerCredentials(context, t, cred, why))
         {
             return errorArray(context, "cannot use " + std::string(file) + ": " + why, "", 0);
         }
@@ -3862,6 +4584,7 @@ RexxMethod5(RexxArrayObject, socket_starttls_server, CSELF, cself, CSTRING, file
                 return errorArray(context, "TLS has already started on this connection", "", 0);
             }
             s->trust = TrustError();
+            s->peerIsClient = true;
             s->sch = schServer(cred);
             setBlocking(s->fd, false);
         }
@@ -3872,12 +4595,12 @@ RexxMethod5(RexxArrayObject, socket_starttls_server, CSELF, cself, CSTRING, file
     {
         return opensslMissing(context);
     }
-    SSL_CTX *ctx = serverContext(file, password, TLS_server_method(), minVersionOf(minVersion), why);
+    SSL_CTX *ctx = serverContext(context, t, TLS_server_method(), minVersionOf(t.minVersion.c_str()), why);
     if (ctx == nullptr)
     {
         return errorArray(context, "cannot use " + std::string(file) + ": " + why, "", 0);
     }
-    if (!attachSsl(s, ctx))
+    if (!attachSsl(s, ctx, true))
     {
         return errorArray(context, "TLS has already started on this connection", "", 0);
     }
@@ -3886,10 +4609,12 @@ RexxMethod5(RexxArrayObject, socket_starttls_server, CSELF, cself, CSTRING, file
     return handshakeStep(context, s, timeout);
 }
 
-// TLSServerSocket's nTLS(file, password, minVersion): the context every
-// accepted connection will share. "OK"; or "ERROR", why.
-RexxMethod4(RexxArrayObject, server_tls, CSELF, cself, CSTRING, file, CSTRING, password, CSTRING, minVersion)
+// TLSServerSocket's nTLS(settings): the context every accepted connection
+// will share. settings: TLSOptions~settings. "OK"; or "ERROR", why.
+RexxMethod2(RexxArrayObject, server_tls, CSELF, cself, RexxArrayObject, settings)
 {
+    TlsSettings t = tlsSettings(context, settings);
+    const char *file = t.file.c_str();
     Sock *s = (Sock *)cself;
     if (s == nullptr || s->fd == BAD_SOCKET)
     {
@@ -3900,7 +4625,7 @@ RexxMethod4(RexxArrayObject, server_tls, CSELF, cself, CSTRING, file, CSTRING, p
     if (useSchannel())
     {
         std::shared_ptr<SchCred> cred;
-        if (!schServerCredentials(file, password, minVersion, cred, why))
+        if (!schServerCredentials(context, t, cred, why))
         {
             return errorArray(context, "cannot use " + std::string(file) + ": " + why, "", 0);
         }
@@ -3918,7 +4643,7 @@ RexxMethod4(RexxArrayObject, server_tls, CSELF, cself, CSTRING, file, CSTRING, p
     {
         return opensslMissing(context);
     }
-    SSL_CTX *ctx = serverContext(file, password, TLS_server_method(), minVersionOf(minVersion), why);
+    SSL_CTX *ctx = serverContext(context, t, TLS_server_method(), minVersionOf(t.minVersion.c_str()), why);
     if (ctx == nullptr)
     {
         return errorArray(context, "cannot use " + std::string(file) + ": " + why, "", 0);
@@ -3933,6 +4658,111 @@ RexxMethod4(RexxArrayObject, server_tls, CSELF, cself, CSTRING, file, CSTRING, p
     s->schCred.reset();                // (an earlier call with Schannel)
 #endif
     return statusResult(context, "OK");
+}
+
+// The certificates the peer presented, each as DER, its own first (none if
+// it presented none): OpenSSL's. (A server's SSL_get_peer_cert_chain leaves
+// the client's own out, a client's has the server's: neither twice.)
+static void sslPeerCertificates(SSL *ssl, std::vector<std::string> &ders)
+{
+    auto add = [&](X509 *x)
+    {
+        unsigned char *der = nullptr;
+        int len = i2d_X509(x, &der);
+        if (len > 0)
+        {
+            std::string d((const char *)der, (size_t)len);
+            OPENSSL_free(der);
+            if (std::find(ders.begin(), ders.end(), d) == ders.end())
+            {
+                ders.push_back(d);
+            }
+        }
+    };
+    X509 *leaf = SSL_get1_peer_certificate(ssl);
+    if (leaf == nullptr)
+    {
+        return;
+    }
+    add(leaf);
+    X509_free(leaf);
+    STACK_OF(X509) *chain = SSL_get_peer_cert_chain(ssl);
+    for (int i = 0; chain != nullptr && i < sk_X509_num(chain); i++)
+    {
+        add(sk_X509_value(chain, i));
+    }
+}
+
+// status ("OK", "PENDING", "NONE") and the certificates, as a result.
+static RexxArrayObject peerCertificatesResult(RexxMethodContext *context, const char *status,
+                                              const std::vector<std::string> &ders)
+{
+    RexxArrayObject list = context->NewArray(ders.size());
+    for (const std::string &d : ders)
+    {
+        context->ArrayAppendString(list, d.data(), d.size());
+    }
+    return statusResult(context, status, list);
+}
+
+// nPeerCertificates: "OK" and the certificates the peer presented in the
+// handshake, each as DER, its own first (an empty array: it presented
+// none); "PENDING" while the handshake has not been made (a socket a
+// TLSServerSocket accepted, not yet read or written); "NONE" without TLS.
+RexxMethod1(RexxArrayObject, socket_peer_certificates, CSELF, cself)
+{
+    Sock *s = (Sock *)cself;
+    std::vector<std::string> ders;
+    const char *status = "NONE";
+    if (s != nullptr)
+    {
+        std::lock_guard<std::mutex> guard(s->mu);
+        if (s->peerKept)
+        {
+            status = "OK";
+            ders = s->peerDers;
+        }
+        else if (s->ssl != nullptr)
+        {
+            status = "PENDING";
+        }
+#ifdef _WIN32
+        else if (s->sch != nullptr)
+        {
+            status = "PENDING";
+        }
+#endif
+    }
+    return peerCertificatesResult(context, status, ders);
+}
+
+// Certificate's nSha256(data): "OK" and data's SHA-256 (32 bytes), for a
+// certificate's fingerprint. Windows' own; elsewhere OpenSSL's.
+RexxMethod1(RexxArrayObject, tls_sha256, RexxStringObject, data)
+{
+    const char *p = context->StringData(data);
+    size_t n = context->StringLength(data);
+#ifdef _WIN32
+    BYTE md[32];
+    DWORD size = sizeof(md);
+    if (!CryptHashCertificate2(L"SHA256", 0, nullptr, (const BYTE *)p, (DWORD)n, md, &size))
+    {
+        return errorArray(context, "cannot compute a SHA-256 fingerprint", "", (long long)GetLastError());
+    }
+    return statusResult(context, "OK", context->NewString((const char *)md, size));
+#else
+    if (!opensslHere())
+    {
+        return opensslMissing(context);
+    }
+    unsigned char md[EVP_MAX_MD_SIZE];
+    unsigned int size = 0;
+    if (EVP_Digest(p, n, md, &size, EVP_sha256(), nullptr) != 1)
+    {
+        return errorArray(context, "cannot compute a SHA-256 fingerprint", "", 0);
+    }
+    return statusResult(context, "OK", context->NewString((const char *)md, size));
+#endif
 }
 
 // nTLSInfo: "OK", protocol ("TLSv1.3"), cipher, 1 if TLS is on (else 0).
@@ -4234,13 +5064,129 @@ static void endAttempts(Sock *s, sock_t keep = BAD_SOCKET)
     s->trying.clear();
 }
 
+// The first part of a connect (P21): the hosts' addresses, and the local
+// address's, looked up at the same time, a slice at a time, within the
+// connect's deadline. NULLOBJECT when the Sock has its addresses; else
+// "AGAIN" and the seconds left, "TIMEOUT", or a lookup's error.
+static RexxArrayObject connectLookups(RexxMethodContext *context, Sock *s, bool hasDeadline,
+                                      Clock::time_point deadline)
+{
+    // Every lookup is started (or looked at); the first one still under way
+    // is waited for.
+    bool waited = false;
+    for (int pass = 0; pass < 2; pass++)
+    {
+        bool pending = false;
+        if (s->hasLocalQ && !s->localA)
+        {
+            int st = lookupStep(s->localQ, pass == 1 && !waited, hasDeadline, deadline, s->localA);
+            waited = waited || pass == 1;
+            if (st == 0)
+            {
+                return statusResult(context, "TIMEOUT");
+            }
+            pending = pending || st != 1;
+        }
+        for (size_t i = 0; i < s->hostQs.size(); i++)
+        {
+            if (s->hostAs[i])
+            {
+                continue;
+            }
+            bool wait = pass == 1 && !waited;
+            int st = lookupStep(s->hostQs[i], wait, hasDeadline, deadline, s->hostAs[i]);
+            waited = waited || wait;
+            if (st == 0)
+            {
+                return statusResult(context, "TIMEOUT");
+            }
+            pending = pending || st != 1;
+        }
+        if (!pending)
+        {
+            break;
+        }
+        if (pass == 1)
+        {
+            return statusResult(context, "AGAIN", context->DoubleToObject(secondsLeft(hasDeadline, deadline)));
+        }
+    }
+    s->lookingUp = false;
+    if (s->hasLocalQ)
+    {
+        if (s->localA->rc != 0 || s->localA->found.empty())
+        {
+            // "local address <it>: unknown host", not the host's error
+            RexxArrayObject r = gaiErrorResult(context, s->localA->rc != 0 ? s->localA->rc : EAI_NONAME);
+            std::string text = std::string("local address ") + s->localName + ": " +
+                context->ObjectToStringValue(context->ArrayAt(r, 2));
+            context->ArrayPut(r, context->String(text.c_str(), text.size()), 2);
+            return r;
+        }
+        const Found &la = s->localA->found[0];
+        memset(&s->local, 0, sizeof(s->local));
+        memcpy(&s->local, &la.addr, la.len);
+        s->localFamily = la.family;
+    }
+    // A list of servers to fall back on (Rony, 4/12/2026, R13): an entry
+    // that cannot be looked up is skipped. Its error counts only when no
+    // entry has an address: it comes after every connection error
+    // (connectRank), and of the lookups the first entry's.
+    int rc = 0;
+    for (size_t i = 0; i < s->hostAs.size(); i++)
+    {
+        const Lookup &a = *s->hostAs[i];
+        if (a.rc != 0)
+        {
+            if (rc == 0)
+            {
+                rc = a.rc;
+            }
+            continue;
+        }
+        for (const Found &f : a.found)
+        {
+            s->addrs.push_back(f.addr);
+            s->addrLens.push_back(f.len);
+        }
+    }
+    if (!s->addrs.empty())
+    {
+        rc = 0;
+    }
+    else if (rc == 0)
+    {
+        rc = EAI_NONAME;
+    }
+    s->hostAs.clear();
+    s->localA.reset();
+    if (rc != 0)
+    {
+        return gaiErrorResult(context, rc);
+    }
+    if (!s->hostList)
+    {
+        interleave(s->addrs, s->addrLens);
+    }
+    return NULLOBJECT;
+}
+
 // One step of a connect, SLICE_MS at most: "OK" (the Sock has its socket),
 // "AGAIN" and the seconds left, "TIMEOUT" (the deadline is for the whole
-// connect), or the error of the address that got furthest (connectFailed).
+// connect, the lookups of its names included), or the error of the address
+// that got furthest (connectFailed).
 static RexxArrayObject connectStep(RexxMethodContext *context, Sock *s, double timeout)
 {
     bool hasDeadline = timeout >= 0;
     Clock::time_point deadline = deadlineFrom(hasDeadline ? timeout : 0);
+    if (s->lookingUp)
+    {
+        RexxArrayObject r = connectLookups(context, s, hasDeadline, deadline);
+        if (r != NULLOBJECT)
+        {
+            return r;
+        }
+    }
     Clock::time_point sliceEnd = Clock::now() + std::chrono::milliseconds(SLICE_MS);
     for (;;)
     {
@@ -4452,57 +5398,14 @@ static RexxArrayObject connectStep(RexxMethodContext *context, Sock *s, double t
     }
 }
 
-// The addresses of host (a name or an address) and port, added to the Sock's.
-// 0, or getaddrinfo's error.
-static int addAddresses(Sock *s, const char *host, const char *port)
-{
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_protocol = IPPROTO_TCP;
-    hints.ai_flags = AI_ADDRCONFIG;
-
-    struct addrinfo *list = nullptr;
-    int rc = getaddrinfo(host, port, &hints, &list);
-    if (rc == EAI_NONAME || rc == EAI_AGAIN || rc == EAI_FAIL
-#ifdef EAI_ADDRFAMILY
-        || rc == EAI_ADDRFAMILY
-#endif
-       )
-    {
-        // AI_ADDRCONFIG hides loopback addresses on a machine with no other
-        // address of that family; try again without it.
-        hints.ai_flags = 0;
-        int rc2 = getaddrinfo(host, port, &hints, &list);
-        if (rc2 == 0)
-        {
-            rc = 0;
-        }
-    }
-    if (rc != 0)
-    {
-        return rc;
-    }
-    for (struct addrinfo *ai = list; ai != nullptr; ai = ai->ai_next)
-    {
-        struct sockaddr_storage ss;
-        memset(&ss, 0, sizeof(ss));
-        memcpy(&ss, ai->ai_addr, ai->ai_addrlen);
-        s->addrs.push_back(ss);
-        s->addrLens.push_back((socklen_type)ai->ai_addrlen);
-    }
-    freeaddrinfo(list);
-    return 0;
-}
-
 // nConnect(host, port, timeout, list, localAddress, localPort): timeout < 0
 // means none (the system's). The Sock is made at once, without a socket;
 // see connectStep. list 1 (a collection given as the host: oosockets.cls,
 // TCPSocket's init): host is several hosts separated by blanks, whose
 // addresses are tried in the order given. localAddress "" and localPort 0:
 // the system's choice (P7); a localAddress that is a name: its first
-// address, as a TCPServerSocket's.
+// address, as a TCPServerSocket's. The names are looked up by connectStep,
+// within the timeout (P21: connectLookups).
 RexxMethod6(RexxArrayObject, socket_connect, CSTRING, host, CSTRING, port, double, timeout, int, list,
             CSTRING, localAddress, int, localPort)
 {
@@ -4510,36 +5413,13 @@ RexxMethod6(RexxArrayObject, socket_connect, CSTRING, host, CSTRING, port, doubl
     s->localPort = localPort;
     if (*localAddress != '\0')
     {
-        struct addrinfo hints;
-        memset(&hints, 0, sizeof(hints));
-        hints.ai_family = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
-        hints.ai_protocol = IPPROTO_TCP;
-        hints.ai_flags = AI_PASSIVE;
-        struct addrinfo *la = nullptr;
-        int lrc = getaddrinfo(localAddress, nullptr, &hints, &la);
-        if (lrc != 0)
-        {
-            // "local address <it>: unknown host", not the host's error
-            delete s;
-            RexxArrayObject r = gaiErrorResult(context, lrc);
-            std::string text = std::string("local address ") + localAddress + ": " +
-                context->ObjectToStringValue(context->ArrayAt(r, 2));
-            context->ArrayPut(r, context->String(text.c_str(), text.size()), 2);
-            return r;
-        }
-        memset(&s->local, 0, sizeof(s->local));
-        memcpy(&s->local, la->ai_addr, la->ai_addrlen);
-        s->localFamily = la->ai_family;
-        freeaddrinfo(la);
+        s->hasLocalQ = true;
+        s->localName = localAddress;
+        s->localQ = addressQuestion(localAddress, nullptr, SOCK_STREAM, IPPROTO_TCP, AI_PASSIVE);
     }
-    int rc = 0;
+    s->hostList = list != 0;
     if (list)
     {
-        // A list of servers to fall back on (Rony, 4/12/2026, R13): an
-        // entry that cannot be looked up is skipped. Its error counts only
-        // when no entry has an address: it comes after every connection
-        // error (connectRank), and of the lookups the first entry's.
         std::string all = host;
         size_t at = 0;
         while (at < all.size())
@@ -4551,29 +5431,18 @@ RexxMethod6(RexxArrayObject, socket_connect, CSTRING, host, CSTRING, port, doubl
             }
             if (end > at)
             {
-                int e = addAddresses(s, all.substr(at, end - at).c_str(), port);
-                if (rc == 0)
-                {
-                    rc = e;
-                }
+                s->hostQs.push_back(addressQuestion(all.substr(at, end - at).c_str(), port, SOCK_STREAM,
+                                                    IPPROTO_TCP, AI_ADDRCONFIG, true));
             }
             at = end + 1;
-        }
-        if (!s->addrs.empty())
-        {
-            rc = 0;
         }
     }
     else
     {
-        rc = addAddresses(s, host, port);
-        interleave(s->addrs, s->addrLens);
+        s->hostQs.push_back(addressQuestion(host, port, SOCK_STREAM, IPPROTO_TCP, AI_ADDRCONFIG, true));
     }
-    if (rc != 0)
-    {
-        delete s;
-        return gaiErrorResult(context, rc);
-    }
+    s->hostAs.resize(s->hostQs.size());
+    s->lookingUp = true;
     setCself(context, s);
     return connectStep(context, s, timeout);
 }
@@ -5015,6 +5884,14 @@ RexxMethod3(RexxArrayObject, sock_buffer_size, CSELF, cself, CSTRING, which, int
         if (helper != BAD_SOCKET)
         {
             setsockopt(helper, SOL_SOCKET, option, (const char *)&bytes, sizeof(bytes));
+        }
+        // a TCPServerSocket's other addresses (P15), as far as they go
+        for (sock_t l : s->listeners)
+        {
+            if (l != BAD_SOCKET)
+            {
+                setsockopt(l, SOL_SOCKET, option, (const char *)&bytes, sizeof(bytes));
+            }
         }
         // a TCPServerSocket's: see server_accept
         (option == SO_SNDBUF ? s->sndSize : s->rcvSize) = bytes;
@@ -5537,7 +6414,22 @@ static RexxArrayObject optionOf(RexxMethodContext *context, sock_t fd, CSTRING n
 RexxMethod4(RexxArrayObject, sock_option, CSELF, cself, CSTRING, name, int, set, int, value)
 {
     Sock *s = (Sock *)cself;
-    return optionOf(context, s == nullptr ? BAD_SOCKET : s->fd, name, set, value);
+    RexxArrayObject r = optionOf(context, s == nullptr ? BAD_SOCKET : s->fd, name, set, value);
+    // A TCPServerSocket on a name's several addresses (P15): what is set on
+    // the first is set on the others, as far as they take it (an option of
+    // IPv6's on a socket of IPv4); the first's answer is the answer.
+    if (set && s != nullptr && s->fd != BAD_SOCKET && !s->listeners.empty()
+        && strcmp(context->ObjectToStringValue(context->ArrayAt(r, 1)), "OK") == 0)
+    {
+        for (sock_t l : s->listeners)
+        {
+            if (l != BAD_SOCKET)
+            {
+                optionOf(context, l, name, set, value);
+            }
+        }
+    }
+    return r;
 }
 
 // nShutdown: no more output (the peer reads end of stream).
@@ -5644,28 +6536,45 @@ RexxMethod2(RexxArrayObject, sock_address, CSELF, cself, CSTRING, which)
     return r;
 }
 
-// Network~resolve(host): the host's addresses as strings, IPv6 and IPv4,
-// in the order the system gives them, without duplicates.
-RexxMethod1(RexxArrayObject, socket_resolve, CSTRING, host)
+// What a lookup's step says when it has no answer: "TIMEOUT", or "LOOKUP"
+// and the seconds left (the method is called again with them).
+static RexxArrayObject lookupWaits(RexxMethodContext *context, int step, bool hasDeadline,
+                                   Clock::time_point deadline)
 {
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_protocol = IPPROTO_TCP;
-    struct addrinfo *list = nullptr;
-    int rc = getaddrinfo(host, nullptr, &hints, &list);
-    if (rc != 0)
+    if (step == 0)
     {
-        return gaiErrorResult(context, rc);
+        return statusResult(context, "TIMEOUT");
+    }
+    return lookupAgain(context, hasDeadline, deadline);
+}
+
+// Network~resolve(host [, timeout]): the host's addresses as strings, IPv6
+// and IPv4, in the order the system gives them, without duplicates.
+// timeout < 0: none. "OK" and the addresses; "LOOKUP" and the seconds left
+// (to be called again with them: P21, see "Lookups"); "TIMEOUT"; or the
+// lookup's error.
+RexxMethod2(RexxArrayObject, socket_resolve, CSTRING, host, double, timeout)
+{
+    bool hasDeadline = timeout >= 0;
+    Clock::time_point deadline = deadlineFrom(hasDeadline ? timeout : 0);
+    std::shared_ptr<Lookup> list;
+    int step = lookupStep(addressQuestion(host, nullptr, SOCK_STREAM, IPPROTO_TCP, 0), true, hasDeadline, deadline,
+                          list);
+    if (step != 1)
+    {
+        return lookupWaits(context, step, hasDeadline, deadline);
+    }
+    if (list->rc != 0)
+    {
+        return gaiErrorResult(context, list->rc);
     }
     RexxArrayObject addrs = context->NewArray(4);
     std::vector<std::string> seen;
-    for (struct addrinfo *ai = list; ai != nullptr; ai = ai->ai_next)
+    for (const Found &ai : list->found)
     {
         std::string text;
         int port;
-        addressText(ai->ai_addr, text, port);
+        addressText((const struct sockaddr *)&ai.addr, text, port);
         bool dup = text.empty();
         for (auto &t : seen)
         {
@@ -5680,17 +6589,16 @@ RexxMethod1(RexxArrayObject, socket_resolve, CSTRING, host)
             context->ArrayAppendString(addrs, text.c_str(), text.size());
         }
     }
-    freeaddrinfo(list);
     return statusResult(context, "OK", addrs);
 }
 
 
-// Network~hostName(address) (P10): the name of an address, by a reverse
-// lookup (getnameinfo, NI_NAMEREQD). "OK" and the name; "OK" and the
-// address itself (as resolve writes it) when it has no name, as Java's
-// getCanonicalHostName; "BADADDRESS" when it is not an IP address; or the
-// lookup's error.
-RexxMethod1(RexxArrayObject, socket_hostname, CSTRING, address)
+// Network~hostName(address [, timeout]) (P10): the name of an address, by a
+// reverse lookup (getnameinfo, NI_NAMEREQD). "OK" and the name; "OK" and
+// the address itself (as resolve writes it) when it has no name, as Java's
+// getCanonicalHostName; "BADADDRESS" when it is not an IP address;
+// "LOOKUP" and "TIMEOUT" as resolve; or the lookup's error.
+RexxMethod2(RexxArrayObject, socket_hostname, CSTRING, address, double, timeout)
 {
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
@@ -5704,9 +6612,21 @@ RexxMethod1(RexxArrayObject, socket_hostname, CSTRING, address)
     std::string text;
     int port;
     addressText(list->ai_addr, text, port);
-    char name[NI_MAXHOST];
-    int rc = getnameinfo(list->ai_addr, (socklen_type)list->ai_addrlen, name, sizeof(name), nullptr, 0, NI_NAMEREQD);
+    Question q;
+    q.reverse = true;
+    memset(&q.sa, 0, sizeof(q.sa));
+    memcpy(&q.sa, list->ai_addr, list->ai_addrlen);
+    q.saLen = (socklen_type)list->ai_addrlen;
     freeaddrinfo(list);
+    bool hasDeadline = timeout >= 0;
+    Clock::time_point deadline = deadlineFrom(hasDeadline ? timeout : 0);
+    std::shared_ptr<Lookup> found;
+    int step = lookupStep(q, true, hasDeadline, deadline, found);
+    if (step != 1)
+    {
+        return lookupWaits(context, step, hasDeadline, deadline);
+    }
+    int rc = found->rc;
     if (rc == EAI_NONAME
 #if defined(EAI_NODATA) && EAI_NODATA != EAI_NONAME
         || rc == EAI_NODATA
@@ -5719,13 +6639,13 @@ RexxMethod1(RexxArrayObject, socket_hostname, CSTRING, address)
     {
         return gaiErrorResult(context, rc);
     }
-    return statusResult(context, "OK", context->String(name));
+    return statusResult(context, "OK", context->String(found->name.c_str(), found->name.size()));
 }
 
-// Network~canonicalName(host) (P10): the host's canonical name, as the
-// system's resolver gives it (getaddrinfo, AI_CANONNAME); the host itself
-// where the resolver gives none.
-RexxMethod1(RexxArrayObject, socket_canonname, CSTRING, host)
+// Network~canonicalName(host [, timeout]) (P10): the host's canonical name,
+// as the system's resolver gives it (getaddrinfo, AI_CANONNAME); the host
+// itself where the resolver gives none. "LOOKUP" and "TIMEOUT" as resolve.
+RexxMethod2(RexxArrayObject, socket_canonname, CSTRING, host, double, timeout)
 {
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
@@ -5747,19 +6667,20 @@ RexxMethod1(RexxArrayObject, socket_canonname, CSTRING, host)
             return statusResult(context, "OK", context->String(text.c_str(), text.size()));
         }
     }
-    list = nullptr;
-    hints.ai_flags = AI_CANONNAME;
-    int rc = getaddrinfo(host, nullptr, &hints, &list);
-    if (rc != 0)
+    bool hasDeadline = timeout >= 0;
+    Clock::time_point deadline = deadlineFrom(hasDeadline ? timeout : 0);
+    std::shared_ptr<Lookup> found;
+    int step = lookupStep(addressQuestion(host, nullptr, SOCK_STREAM, IPPROTO_TCP, AI_CANONNAME), true, hasDeadline,
+                          deadline, found);
+    if (step != 1)
     {
-        return gaiErrorResult(context, rc);
+        return lookupWaits(context, step, hasDeadline, deadline);
     }
-    std::string name = host;
-    if (list != nullptr && list->ai_canonname != nullptr && *list->ai_canonname != '\0')
+    if (found->rc != 0)
     {
-        name = list->ai_canonname;
+        return gaiErrorResult(context, found->rc);
     }
-    freeaddrinfo(list);
+    std::string name = found->canonical.empty() ? std::string(host) : found->canonical;
     return statusResult(context, "OK", context->String(name.c_str(), name.size()));
 }
 
@@ -5786,6 +6707,145 @@ static int bindAndListen(sock_t fd, const struct sockaddr *sa, socklen_type len,
         return lastError();
     }
     return 0;
+}
+
+// An error that says this machine has no such address, or no such family
+// (no IPv6): a name's address that fails so is left out (P15).
+static bool notOnThisMachine(int err)
+{
+#ifdef _WIN32
+    return err == WSAEADDRNOTAVAIL || err == WSAEAFNOSUPPORT || err == WSAEPROTONOSUPPORT
+           || err == WSAEPFNOSUPPORT;
+#else
+    return err == EADDRNOTAVAIL || err == EAFNOSUPPORT || err == EPROTONOSUPPORT
+  #ifdef EPFNOSUPPORT
+           || err == EPFNOSUPPORT
+  #endif
+           ;
+#endif
+}
+
+// A server on a name listens on every address of the name (P15, Rony's F5:
+// "localhost" is ::1 and 127.0.0.1, and a server on ::1 only refuses every
+// client of IPv4): one socket each, the first in fd, the others in
+// listeners; accept and select wait on all of them. The same address given
+// twice by the resolver is one. An address that is not on this machine, or
+// of a family it does not have, is left out; any other failure (the port in
+// use, not allowed) fails the server, so that it never listens on part of
+// the name without saying so. With port 0 the first socket's port, chosen by
+// the system, is asked for on the others, and if one of them finds it in
+// use, everything is tried again (a few times) for another port. Where the
+// name has IPv4 and IPv6 addresses, the IPv6 sockets take IPv6 only.
+static const int LISTEN_TRIES = 8;
+
+static RexxArrayObject listenOnEvery(RexxMethodContext *context, const std::vector<Found> &found, int portNumber,
+                                     int backlog)
+{
+    std::vector<const Found *> addrs;
+    bool v4 = false, v6 = false;
+    for (const Found &ai : found)
+    {
+        bool seen = false;
+        for (const Found *a : addrs)
+        {
+            if (a->family == ai.family && a->len == ai.len && memcmp(&a->addr, &ai.addr, ai.len) == 0)
+            {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen)
+        {
+            addrs.push_back(&ai);
+            v4 = v4 || ai.family == AF_INET;
+            v6 = v6 || ai.family == AF_INET6;
+        }
+    }
+    int failed = 0;
+    for (int attempt = 1; ; attempt++)
+    {
+        std::vector<sock_t> fds;
+        int chosen = portNumber;
+        int skipped = 0;                 // the last address left out, and why
+        failed = 0;
+        bool again = false;
+        for (const Found *ai : addrs)
+        {
+            struct sockaddr_storage sa;
+            memcpy(&sa, &ai->addr, ai->len);
+            if (!fds.empty() && portNumber == 0)
+            {
+                if (ai->family == AF_INET6)
+                {
+                    ((struct sockaddr_in6 *)&sa)->sin6_port = htons((unsigned short)chosen);
+                }
+                else
+                {
+                    ((struct sockaddr_in *)&sa)->sin_port = htons((unsigned short)chosen);
+                }
+            }
+            sock_t fd = socket(ai->family, ai->socktype, ai->protocol);
+            int err = fd == BAD_SOCKET ? lastError() : 0;
+            if (fd != BAD_SOCKET)
+            {
+                prepareSocket(fd);
+                if (ai->family == AF_INET6 && v4)
+                {
+                    int one = 1;
+                    setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&one, sizeof(one));
+                }
+                err = bindAndListen(fd, (const struct sockaddr *)&sa, ai->len, backlog);
+                if (err == 0)
+                {
+                    if (fds.empty() && portNumber == 0)
+                    {
+                        struct sockaddr_storage mine;
+                        socklen_type len = sizeof(mine);
+                        if (getsockname(fd, (struct sockaddr *)&mine, &len) == 0)
+                        {
+                            std::string text;
+                            addressText((struct sockaddr *)&mine, text, chosen);
+                        }
+                    }
+                    fds.push_back(fd);
+                    continue;
+                }
+                closesock(fd);
+            }
+            if (notOnThisMachine(err))
+            {
+                skipped = err;
+                continue;
+            }
+            failed = err;
+            again = portNumber == 0 && !fds.empty() && attempt < LISTEN_TRIES
+#ifdef _WIN32
+                    && (err == WSAEADDRINUSE || err == WSAEACCES);
+#else
+                    && err == EADDRINUSE;
+#endif
+            break;
+        }
+        if (failed == 0 && !fds.empty())
+        {
+            for (sock_t fd : fds)
+            {
+                setBlocking(fd, false);
+            }
+            Sock *s = new Sock(fds[0]);
+            s->listeners.assign(fds.begin() + 1, fds.end());
+            setCself(context, s);
+            return statusResult(context, "OK");
+        }
+        for (sock_t fd : fds)
+        {
+            closesock(fd);
+        }
+        if (!again)
+        {
+            return errorResult(context, failed != 0 ? failed : skipped);
+        }
+    }
 }
 
 // nListen(port, address, backlog): address "" means every address, IPv6
@@ -5851,41 +6911,19 @@ RexxMethod3(RexxArrayObject, server_listen, CSTRING, port, CSTRING, address, int
         return statusResult(context, "OK");
     }
 
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_protocol = IPPROTO_TCP;
-    hints.ai_flags = AI_PASSIVE;
-    struct addrinfo *list = nullptr;
-    int rc = getaddrinfo(address, port, &hints, &list);
-    if (rc != 0)
+    // An address that is a name is looked up a slice at a time: "LOOKUP",
+    // and the method is called again (see "Lookups").
+    std::shared_ptr<Lookup> found;
+    if (lookupStep(addressQuestion(address, port, SOCK_STREAM, IPPROTO_TCP, AI_PASSIVE), true, false,
+                   Clock::time_point(), found) != 1)
     {
-        return gaiErrorResult(context, rc);
+        return lookupAgain(context, false, Clock::time_point());
     }
-    int lastErr = 0;
-    for (struct addrinfo *ai = list; ai != nullptr; ai = ai->ai_next)
+    if (found->rc != 0)
     {
-        sock_t fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (fd == BAD_SOCKET)
-        {
-            lastErr = lastError();
-            continue;
-        }
-        prepareSocket(fd);
-        int err = bindAndListen(fd, ai->ai_addr, (socklen_type)ai->ai_addrlen, backlog);
-        if (err == 0)
-        {
-            freeaddrinfo(list);
-            setBlocking(fd, false);
-            setCself(context, new Sock(fd));
-            return statusResult(context, "OK");
-        }
-        lastErr = err;
-        closesock(fd);
+        return gaiErrorResult(context, found->rc);
     }
-    freeaddrinfo(list);
-    return errorResult(context, lastErr);
+    return listenOnEvery(context, found->found, atoi(port), backlog);
 }
 
 // nAccept(timeout): "OK" and a .Pointer for TCPSocket's nAdopt, or
@@ -5906,7 +6944,35 @@ RexxMethod2(RexxArrayObject, server_accept, CSELF, cself, double, timeout)
         {
             return closedResult(context);
         }
-        sock_t fd = accept(lfd, nullptr, nullptr);
+        // A server on a name's several addresses (P15): each in turn, from
+        // the one after the last that gave a client, so that none is left
+        // waiting while another is busy.
+        std::vector<sock_t> all(1, lfd);
+        for (sock_t l : s->listeners)
+        {
+            if (l != BAD_SOCKET)
+            {
+                all.push_back(l);
+            }
+        }
+        sock_t fd = BAD_SOCKET;
+        int e = 0;
+        size_t first = s->nextListener % all.size();
+        for (size_t k = 0; k < all.size(); k++)
+        {
+            size_t i = (first + k) % all.size();
+            fd = accept(all[i], nullptr, nullptr);
+            if (fd != BAD_SOCKET)
+            {
+                s->nextListener = i + 1;
+                break;
+            }
+            e = lastError();
+            if (!wouldBlock(e) && !interrupted(e))
+            {
+                break;
+            }
+        }
         if (fd != BAD_SOCKET)
         {
             prepareSocket(fd);
@@ -5938,6 +7004,7 @@ RexxMethod2(RexxArrayObject, server_accept, CSELF, cself, double, timeout)
                     // TLSServerSocket with Schannel: the handshake happens
                     // on the first read or write, as below.
                     c->sch = schServer(s->schCred);
+                    c->peerIsClient = true;
                 }
 #endif
             }
@@ -5945,14 +7012,13 @@ RexxMethod2(RexxArrayObject, server_accept, CSELF, cself, double, timeout)
             {
                 // TLSServerSocket: the handshake happens on the first read
                 // or write, in whatever activity serves this client.
-                if (attachSsl(c, ctx))
+                if (attachSsl(c, ctx, true))
                 {
                     SSL_set_accept_state(c->ssl);
                 }
             }
             return statusResult(context, "OK", context->NewPointer(c));
         }
-        int e = lastError();
         if (interrupted(e))
         {
             continue;
@@ -5962,7 +7028,8 @@ RexxMethod2(RexxArrayObject, server_accept, CSELF, cself, double, timeout)
             return errorResult(context, e);
         }
         int err = 0;
-        int w = waitSlice(lfd, POLLIN, hasDeadline, deadline, &err);
+        int w = all.size() == 1 ? waitSlice(lfd, POLLIN, hasDeadline, deadline, &err)
+                                : waitSliceAll(all, POLLIN, hasDeadline, deadline, &err);
         if (w == 0)
         {
             return statusResult(context, "TIMEOUT");
@@ -6067,7 +7134,8 @@ static int bindDatagram(sock_t fd, const struct sockaddr *sa, socklen_type len, 
 // A bound UDP socket: on port, address "" meaning every address (IPv6 and
 // IPv4 on one socket, IPv4 alone where there is no IPv6; v6only: the socket
 // of IPv6 takes no IPv4, see MCAST_SPLIT). 0 and the socket in fd; or an
-// error code (a getaddrinfo one if gai is set).
+// error code (a getaddrinfo one if gai is set; LOOKUP_PENDING, with gai set,
+// while the address, a name, is being looked up: see "Lookups").
 static int openDatagram(const char *port, const char *address, bool shared, bool v6only, sock_t &out, bool &gai)
 {
     gai = false;
@@ -6123,40 +7191,37 @@ static int openDatagram(const char *port, const char *address, bool shared, bool
         return 0;
     }
 
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_DGRAM;
-    hints.ai_protocol = IPPROTO_UDP;
-    hints.ai_flags = AI_PASSIVE;
-    struct addrinfo *list = nullptr;
-    int rc = getaddrinfo(address, port, &hints, &list);
-    if (rc != 0)
+    std::shared_ptr<Lookup> found;
+    if (lookupStep(addressQuestion(address, port, SOCK_DGRAM, IPPROTO_UDP, AI_PASSIVE), true, false,
+                   Clock::time_point(), found) != 1)
     {
         gai = true;
-        return rc;
+        return LOOKUP_PENDING;
+    }
+    if (found->rc != 0)
+    {
+        gai = true;
+        return found->rc;
     }
     int lastErr = 0;
-    for (struct addrinfo *ai = list; ai != nullptr; ai = ai->ai_next)
+    for (const Found &ai : found->found)
     {
-        sock_t fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        sock_t fd = socket(ai.family, ai.socktype, ai.protocol);
         if (fd == BAD_SOCKET)
         {
             lastErr = lastError();
             continue;
         }
         prepareSocket(fd);
-        int err = bindDatagram(fd, ai->ai_addr, (socklen_type)ai->ai_addrlen, shared);
+        int err = bindDatagram(fd, (const struct sockaddr *)&ai.addr, ai.len, shared);
         if (err == 0)
         {
-            freeaddrinfo(list);
             out = fd;
             return 0;
         }
         lastErr = err;
         closesock(fd);
     }
-    freeaddrinfo(list);
     return lastErr;
 }
 
@@ -6331,6 +7396,10 @@ RexxMethod3(RexxArrayObject, udp_open, CSTRING, port, CSTRING, address, logical_
     for (int attempt = 0; ; attempt++)
     {
         int err = openDatagram(port, address, shared != 0, split, fd, gai);
+        if (gai && err == LOOKUP_PENDING)
+        {
+            return lookupAgain(context, false, Clock::time_point());
+        }
         if (err != 0)
         {
             return gai ? gaiErrorResult(context, err) : errorResult(context, err);
@@ -6378,7 +7447,8 @@ RexxMethod3(RexxArrayObject, udp_open, CSTRING, port, CSTRING, address, logical_
 
 // The address to send to (or connect to): host and port resolved, in the
 // form the socket takes (IPv4 as ::ffff:a.b.c.d on an IPv6 socket that
-// takes IPv4). Returns nullptr and fills to/len, or an error result.
+// takes IPv4). Returns nullptr and fills to/len, or an error result, or
+// "LOOKUP" while a name is being looked up.
 static RexxArrayObject datagramTarget(RexxMethodContext *context, Sock *s, const char *host, const char *port,
                                       struct sockaddr_storage &to, socklen_type &toLen)
 {
@@ -6398,27 +7468,28 @@ static RexxArrayObject datagramTarget(RexxMethodContext *context, Sock *s, const
         takes4 = v6only == 0;
     }
 
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_DGRAM;
-    hints.ai_protocol = IPPROTO_UDP;
-    struct addrinfo *list = nullptr;
-    int rc = getaddrinfo(host, port, &hints, &list);
-    if (rc != 0)
+    // A name is looked up a slice at a time: "LOOKUP", and the method is
+    // called again (see "Lookups").
+    std::shared_ptr<Lookup> list;
+    if (lookupStep(addressQuestion(host, port, SOCK_DGRAM, IPPROTO_UDP, 0), true, false, Clock::time_point(),
+                   list) != 1)
     {
-        return gaiErrorResult(context, rc);
+        return lookupAgain(context, false, Clock::time_point());
     }
-    struct addrinfo *v4 = nullptr, *v6 = nullptr;
-    for (struct addrinfo *ai = list; ai != nullptr; ai = ai->ai_next)
+    if (list->rc != 0)
     {
-        if (ai->ai_family == AF_INET && v4 == nullptr)
+        return gaiErrorResult(context, list->rc);
+    }
+    const Found *v4 = nullptr, *v6 = nullptr;
+    for (const Found &ai : list->found)
+    {
+        if (ai.family == AF_INET && v4 == nullptr)
         {
-            v4 = ai;
+            v4 = &ai;
         }
-        if (ai->ai_family == AF_INET6 && v6 == nullptr)
+        if (ai.family == AF_INET6 && v6 == nullptr)
         {
-            v6 = ai;
+            v6 = &ai;
         }
     }
     memset(&to, 0, sizeof(to));
@@ -6431,12 +7502,12 @@ static RexxArrayObject datagramTarget(RexxMethodContext *context, Sock *s, const
 #endif
     if (v4 != nullptr && asIPv4)
     {
-        memcpy(&to, v4->ai_addr, v4->ai_addrlen);
-        toLen = (socklen_type)v4->ai_addrlen;
+        memcpy(&to, &v4->addr, v4->len);
+        toLen = v4->len;
     }
     else if (v4 != nullptr && takes4)
     {
-        const struct sockaddr_in *a = (const struct sockaddr_in *)v4->ai_addr;
+        const struct sockaddr_in *a = (const struct sockaddr_in *)&v4->addr;
         struct sockaddr_in6 *m = (struct sockaddr_in6 *)&to;
         m->sin6_family = AF_INET6;
         m->sin6_port = a->sin_port;
@@ -6448,14 +7519,13 @@ static RexxArrayObject datagramTarget(RexxMethodContext *context, Sock *s, const
     }
     else if (v6 != nullptr && takes6)
     {
-        memcpy(&to, v6->ai_addr, v6->ai_addrlen);
-        toLen = (socklen_type)v6->ai_addrlen;
+        memcpy(&to, &v6->addr, v6->len);
+        toLen = v6->len;
     }
     else
     {
         found = false;
     }
-    freeaddrinfo(list);
     if (!found)
     {
 #ifdef _WIN32
@@ -7451,16 +8521,17 @@ RexxMethod4(RexxArrayObject, mcast_group, CSELF, cself, CSTRING, group, CSTRING,
     {
         return closedResult(context);
     }
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_DGRAM;
-    hints.ai_protocol = IPPROTO_UDP;
-    struct addrinfo *list = nullptr;
-    int rc = getaddrinfo(group, nullptr, &hints, &list);
-    if (rc != 0)
+    // A group given by name is looked up a slice at a time: "LOOKUP", and
+    // the method is called again (see "Lookups").
+    std::shared_ptr<Lookup> list;
+    if (lookupStep(addressQuestion(group, nullptr, SOCK_DGRAM, IPPROTO_UDP, 0), true, false, Clock::time_point(),
+                   list) != 1)
     {
-        return gaiErrorResult(context, rc);
+        return lookupAgain(context, false, Clock::time_point());
+    }
+    if (list->rc != 0)
+    {
+        return gaiErrorResult(context, list->rc);
     }
     int family = socketFamily(s->fd);
     bool takes4 = family == AF_INET;
@@ -7479,29 +8550,28 @@ RexxMethod4(RexxArrayObject, mcast_group, CSELF, cself, CSTRING, group, CSTRING,
 #endif
     // The group's address of the family the socket takes (IPv4 first, for
     // a name with both).
-    struct addrinfo *pick = nullptr;
-    for (struct addrinfo *ai = list; ai != nullptr && pick == nullptr; ai = ai->ai_next)
+    const Found *pick = nullptr;
+    for (const Found &ai : list->found)
     {
-        if (ai->ai_family == AF_INET && takes4)
+        if (pick == nullptr && ai.family == AF_INET && takes4)
         {
-            pick = ai;
+            pick = &ai;
         }
     }
-    for (struct addrinfo *ai = list; ai != nullptr && pick == nullptr; ai = ai->ai_next)
+    for (const Found &ai : list->found)
     {
-        if (ai->ai_family == AF_INET6 && family == AF_INET6)
+        if (pick == nullptr && ai.family == AF_INET6 && family == AF_INET6)
         {
-            pick = ai;
+            pick = &ai;
         }
     }
     struct sockaddr_storage g;
     memset(&g, 0, sizeof(g));
     if (pick != nullptr)
     {
-        memcpy(&g, pick->ai_addr, pick->ai_addrlen);
+        memcpy(&g, &pick->addr, pick->len);
     }
-    bool any = list != nullptr;
-    freeaddrinfo(list);
+    bool any = !list->found.empty();
     if (pick == nullptr)
     {
 #ifdef _WIN32
@@ -7971,6 +9041,7 @@ static DtlsConn *newConn(DtlsEndpoint *ep, const struct sockaddr_storage &peer, 
     BIO_set_data(bio, c);
     SSL_set_bio(c->ssl, bio, bio);
     SSL_set_app_data(c->ssl, static_cast<PeerCheck *>(c));
+    c->peerIsClient = ep->server;
     return c;
 }
 
@@ -8030,6 +9101,8 @@ static TlsOutcome dtlsOutcome(DtlsConn *c, int rc)
     o.socketError = c->ioError;
     o.sslError = ERR_peek_last_error();
     o.verifyResult = SSL_get_verify_result(c->ssl);
+    o.peerIsClient = c->peerIsClient;
+    o.trust = c->trust;
     if (e == SSL_ERROR_ZERO_RETURN)
     {
         o.status = TLS_EOF;
@@ -8406,6 +9479,9 @@ static void schDtlsStep(DtlsEndpoint *ep, DtlsConn *c, std::string *d)
         }
         DWORD mtu = SCH_DTLS_MTU;
         SetContextAttributesW(&x->ctx, SECPKG_ATTR_DTLS_MTU, &mtu, sizeof(mtu));
+        x->identity.reset();               // the client's key is not needed any more
+        schPeerCertificates(x, c->peerDers);
+        c->peerKept = true;
         x->done = true;
         c->state = DtlsConn::OPEN;
         return;
@@ -8564,7 +9640,8 @@ static int schDtlsTimer(DtlsEndpoint *ep, DtlsConn *c)
 }
 
 // The client's DTLS by Schannel: credentials, and the connection.
-static SECURITY_STATUS schDtlsClient(DtlsConn *c, RexxMethodContext *context, RexxArrayObject trusted)
+static SECURITY_STATUS schDtlsClient(DtlsConn *c, RexxMethodContext *context, const TlsSettings &t,
+                                     std::string &why)
 {
     Sch *x = new Sch();
     x->datagram = true;
@@ -8573,19 +9650,8 @@ static SECURITY_STATUS schDtlsClient(DtlsConn *c, RexxMethodContext *context, Re
     {
         x->target = wide(c->host);
     }
-    size_t count = context->ArrayItems(trusted);
-    for (size_t i = 1; i <= count; i++)
-    {
-        RexxObjectPtr item = context->ArrayAt(trusted, i);
-        if (item != NULLOBJECT)
-        {
-            RexxStringObject der = context->ObjectToString(item);
-            x->trusted.push_back(std::string(context->StringData(der), context->StringLength(der)));
-        }
-    }
-    return schCredentials(SECPKG_CRED_OUTBOUND,
-                          SCH_USE_STRONG_CRYPTO | SCH_CRED_NO_DEFAULT_CREDS | SCH_CRED_MANUAL_CRED_VALIDATION,
-                          SP_PROT_DTLS1_2_CLIENT, nullptr, x->cred, true);
+    x->trusted = trustedDers(context, t.trusted);
+    return schClientCredentials(x, SP_PROT_DTLS1_2_CLIENT, true, t, why);
 }
 
 #endif
@@ -8608,6 +9674,8 @@ static void driveConn(DtlsEndpoint *ep, DtlsConn *c)
         int rc = SSL_do_handshake(c->ssl);
         if (rc == 1)
         {
+            sslPeerCertificates(c->ssl, c->peerDers);
+            c->peerKept = true;
             c->state = DtlsConn::OPEN;
         }
         else
@@ -9053,14 +10121,18 @@ static RexxArrayObject clientStep(RexxMethodContext *context, DtlsHandle *h, dou
 
 /* ---- the client -------------------------------------------------------------- */
 
-// nConnect(host, port, trusted, minVersion, timeout): a UDP socket
-// connected to host and port, and the DTLS handshake. "OK"; "AGAIN" and the
-// seconds left (nMore goes on); "TIMEOUT"; "SOCKET", text, name, number (no
-// socket to the host: resolving, creating); or "ERROR", text, name, number
-// (the handshake).
-RexxMethod5(RexxArrayObject, dtls_connect, CSTRING, host, CSTRING, port, RexxArrayObject, trusted,
-            CSTRING, minVersion, double, timeout)
+// nConnect(host, port, settings, timeout): a UDP socket connected to host
+// and port, and the DTLS handshake. settings: TLSOptions~settings. "OK";
+// "LOOKUP" and the seconds left (the host is being looked up: nConnect
+// again, with them); "AGAIN" and the seconds left (nMore goes on);
+// "TIMEOUT"; "SOCKET", text,
+// name, number (no socket to the host: resolving, creating); or "ERROR",
+// text, name, number (the handshake, the client's own certificate).
+RexxMethod4(RexxArrayObject, dtls_connect, CSTRING, host, CSTRING, port, RexxArrayObject, settings,
+            double, timeout)
 {
+    TlsSettings t = tlsSettings(context, settings);
+    const char *minVersion = t.minVersion.c_str();
 #ifdef _WIN32
     bool bySchannel = dtlsClientBySchannel();
     if (bySchannel && strcmp(minVersion, "1.3") == 0)
@@ -9074,41 +10146,86 @@ RexxMethod5(RexxArrayObject, dtls_connect, CSTRING, host, CSTRING, port, RexxArr
     {
         return opensslMissing(context);
     }
+#ifdef _WIN32
+    if (bySchannel && !t.file.empty())
+    {
+        // Schannel's DTLS client does not get through a handshake in which
+        // the server asks for a certificate (measured, 6/12/2026, against
+        // OpenSSL's server: SEC_E_INVALID_TOKEN with a certificate, no answer
+        // without one). OpenSSL's does: as the DTLS server, a client that has
+        // a certificate needs OpenSSL.
+        std::string why;
+        if (!osslLoad(why))
+        {
+            return errorArray(context, "DTLS with a client's certificate needs OpenSSL: " + why, "OPENSSL", 0);
+        }
+        return errorArray(context, "DTLS with a client's certificate needs OpenSSL's DTLS client (OOSOCKETS_TLS is schannel)",
+                          "OPENSSL", 0);
+    }
+#endif
     int minProto = bySchannel ? DTLS1_2_VERSION : dtlsMinVersion(minVersion);
     if (minProto < 0)
     {
         return dtlsUnsupported(context);
     }
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_DGRAM;
-    hints.ai_protocol = IPPROTO_UDP;
-    struct addrinfo *list = nullptr;
-    int rc = getaddrinfo(host, port, &hints, &list);
-    if (rc != 0)
+    // The host's addresses (P21): a name is looked up a slice at a time,
+    // within the timeout; "LOOKUP" and the seconds left, and the method is
+    // called again (see "Lookups").
+    bool hasDeadline = timeout >= 0;
+    Clock::time_point deadline = deadlineFrom(hasDeadline ? timeout : 0);
+    Question question = addressQuestion(host, port, SOCK_DGRAM, IPPROTO_UDP, 0);
+    std::shared_ptr<Lookup> list;
+    int looked = lookupStep(question, true, hasDeadline, deadline, list);
+    if (looked == 0)
     {
-        RexxArrayObject r = gaiErrorResult(context, rc);
+        return statusResult(context, "TIMEOUT");
+    }
+    if (looked == 2)
+    {
+        return lookupAgain(context, hasDeadline, deadline);
+    }
+    // The client's own certificate, before anything is sent
+    SSL_CTX *clientCtx = nullptr;
+    if (!bySchannel)
+    {
+        std::string why;
+        clientCtx = clientContext(context, DTLS_client_method(), minProto, t, why);
+        if (clientCtx == nullptr)
+        {
+            return errorArray(context, why, "", 0);
+        }
+    }
+    struct ClientCtxGuard
+    {
+        SSL_CTX *&c;
+        ~ClientCtxGuard() { if (c != nullptr) { SSL_CTX_free(c); } }
+    } clientCtxGuard{clientCtx};
+    if (list->rc != 0 || list->found.empty())
+    {
+        RexxArrayObject r = gaiErrorResult(context, list->rc != 0 ? list->rc : EAI_NONAME);
         context->ArrayPut(r, context->String("SOCKET"), 1);
         return r;
     }
     // IPv4 first, for a name with both (as UDPSocket~send: UDP cannot try
     // the next address).
-    struct addrinfo *pick = nullptr;
-    for (struct addrinfo *ai = list; ai != nullptr && pick == nullptr; ai = ai->ai_next)
+    const Found *pick = nullptr;
+    for (const Found &ai : list->found)
     {
-        pick = ai->ai_family == AF_INET ? ai : nullptr;
+        if (pick == nullptr && ai.family == AF_INET)
+        {
+            pick = &ai;
+        }
     }
     if (pick == nullptr)
     {
-        pick = list;
+        pick = &list->found[0];
     }
-    sock_t fd = socket(pick->ai_family, SOCK_DGRAM, IPPROTO_UDP);
+    sock_t fd = socket(pick->family, SOCK_DGRAM, IPPROTO_UDP);
     int err = fd == BAD_SOCKET ? lastError() : 0;
     if (fd != BAD_SOCKET)
     {
         prepareSocket(fd);
-        if (connect(fd, pick->ai_addr, (socklen_type)pick->ai_addrlen) != 0)
+        if (connect(fd, (const struct sockaddr *)&pick->addr, pick->len) != 0)
         {
             err = lastError();
             closesock(fd);
@@ -9117,9 +10234,8 @@ RexxMethod5(RexxArrayObject, dtls_connect, CSTRING, host, CSTRING, port, RexxArr
     }
     struct sockaddr_storage peer;
     memset(&peer, 0, sizeof(peer));
-    socklen_type peerLen = (socklen_type)pick->ai_addrlen;
-    memcpy(&peer, pick->ai_addr, pick->ai_addrlen);
-    freeaddrinfo(list);
+    socklen_type peerLen = pick->len;
+    memcpy(&peer, &pick->addr, pick->len);
     if (fd == BAD_SOCKET)
     {
         RexxArrayObject r = errorResult(context, err);
@@ -9143,11 +10259,16 @@ RexxMethod5(RexxArrayObject, dtls_connect, CSTRING, host, CSTRING, port, RexxArr
         c->peerLen = peerLen;
         c->host = host;
         c->accepted = true;              // it belongs to its DTLSSocket
-        SECURITY_STATUS st = schDtlsClient(c, context, trusted);
+        std::string why;
+        SECURITY_STATUS st = schDtlsClient(c, context, t, why);
         if (st != SEC_E_OK)
         {
             freeConn(c);
             delete h;                    // and the endpoint, and its socket
+            if (!why.empty())
+            {
+                return errorArray(context, why, "", 0);
+            }
             return secResult(context, st, "cannot start DTLS: ");
         }
         ep->client = c;
@@ -9160,7 +10281,8 @@ RexxMethod5(RexxArrayObject, dtls_connect, CSTRING, host, CSTRING, port, RexxArr
         return clientStep(context, h, timeout);
     }
 #endif
-    ep->ctx = clientContext(context, DTLS_client_method(), minProto, trusted);
+    ep->ctx = clientCtx;
+    clientCtx = nullptr;                 // the endpoint's from now on
     SSL_CTX_set_options(ep->ctx, SSL_OP_NO_RENEGOTIATION);
     DtlsConn *c = newConn(ep, peer, peerLen);
     c->host = host;
@@ -9190,12 +10312,14 @@ RexxMethod2(RexxArrayObject, dtls_more, CSELF, cself, double, timeout)
 
 /* ---- the server -------------------------------------------------------------- */
 
-// nListen(port, address, file, password, minVersion): a DTLS server on a
-// UDP port. "OK"; "SOCKET", text, name, number; or "ERROR", text (the
-// certificate).
-RexxMethod5(RexxArrayObject, dtls_listen, CSTRING, port, CSTRING, address, CSTRING, file, CSTRING, password,
-            CSTRING, minVersion)
+// nListen(port, address, settings): a DTLS server on a UDP port. settings:
+// TLSOptions~settings. "OK"; "SOCKET", text, name, number; or "ERROR", text
+// (the certificate).
+RexxMethod3(RexxArrayObject, dtls_listen, CSTRING, port, CSTRING, address, RexxArrayObject, settings)
 {
+    TlsSettings t = tlsSettings(context, settings);
+    const char *minVersion = t.minVersion.c_str();
+    const char *file = t.file.c_str();
     if (!opensslHere())
     {
         return opensslMissing(context);
@@ -9205,8 +10329,20 @@ RexxMethod5(RexxArrayObject, dtls_listen, CSTRING, port, CSTRING, address, CSTRI
     {
         return dtlsUnsupported(context);
     }
+    // An address that is a name is looked up first, a slice at a time:
+    // "LOOKUP", and the method is called again (see "Lookups");
+    // openDatagram then has its answer.
+    if (address[0] != '\0')
+    {
+        std::shared_ptr<Lookup> looked;
+        if (lookupStep(addressQuestion(address, port, SOCK_DGRAM, IPPROTO_UDP, AI_PASSIVE), true, false,
+                       Clock::time_point(), looked) != 1)
+        {
+            return lookupAgain(context, false, Clock::time_point());
+        }
+    }
     std::string why;
-    SSL_CTX *ctx = serverContext(file, password, DTLS_server_method(), minProto, why);
+    SSL_CTX *ctx = serverContext(context, t, DTLS_server_method(), minProto, why);
     if (ctx == nullptr)
     {
         return errorArray(context, "cannot use " + std::string(file) + ": " + why, "", 0);
@@ -9217,6 +10353,11 @@ RexxMethod5(RexxArrayObject, dtls_listen, CSTRING, port, CSTRING, address, CSTRI
     sock_t fd;
     bool gai;
     int err = openDatagram(port, address, false, false, fd, gai);
+    if (gai && err == LOOKUP_PENDING)
+    {
+        SSL_CTX_free(ctx);
+        return lookupAgain(context, false, Clock::time_point());
+    }
     if (err != 0)
     {
         SSL_CTX_free(ctx);
@@ -9383,6 +10524,48 @@ RexxMethod3(RexxArrayObject, dtls_send, CSELF, cself, RexxStringObject, data, do
     return tlsIoResult(context, o);
 }
 
+// nHandshake(timeout): waits for the handshake to end, as the first send
+// of a client a DTLSServerSocket accepted does (DTLSSocket~peerCertificate
+// there): "OK"; "TIMEOUT"; "AGAIN" and the seconds left; or the failure.
+RexxMethod2(RexxArrayObject, dtls_handshake, CSELF, cself, double, timeout)
+{
+    DtlsHandle *h = handleOf(cself);
+    if (h == nullptr || h->conn == nullptr)
+    {
+        return closedResult(context);
+    }
+    DtlsEndpoint *ep = h->ep.get();
+    DtlsConn *c = h->conn;
+    std::unique_lock<std::mutex> lk(ep->mu);
+    if (ep->closing || ep->fd == BAD_SOCKET)
+    {
+        return closedResult(context);
+    }
+    if (c->state == DtlsConn::HANDSHAKING)
+    {
+        bool hasDeadline = timeout >= 0;
+        Clock::time_point deadline = deadlineFrom(hasDeadline ? timeout : 0);
+        int w = dtlsWait(ep, lk, hasDeadline, deadline, [&]() { return c->state != DtlsConn::HANDSHAKING; });
+        if (w == 0)
+        {
+            return statusResult(context, "TIMEOUT");
+        }
+        if (w == 2)
+        {
+            return statusResult(context, "AGAIN", context->DoubleToObject(secondsLeft(hasDeadline, deadline)));
+        }
+        if (w < 0)
+        {
+            return closedResult(context);
+        }
+    }
+    if (c->state != DtlsConn::OPEN)
+    {
+        return connResult(context, c);
+    }
+    return statusResult(context, "OK");
+}
+
 // nReceive(timeout): "OK", data, address, port; "TIMEOUT"; "AGAIN" and
 // the seconds left; or an error ("EOF" as its name once the peer closed).
 RexxMethod2(RexxArrayObject, dtls_receive, CSELF, cself, double, timeout)
@@ -9458,6 +10641,29 @@ RexxMethod1(RexxArrayObject, dtls_info, CSELF, cself)
     context->ArrayAppendString(r, protocol.c_str(), protocol.size());
     context->ArrayAppendString(r, cipher.c_str(), cipher.size());
     return r;
+}
+
+// nPeerCertificates: as a TCPSocket's ("OK" and the certificates, "PENDING"
+// while the handshake has not ended, "NONE" for a closed one).
+RexxMethod1(RexxArrayObject, dtls_peer_certificates, CSELF, cself)
+{
+    DtlsHandle *h = handleOf(cself);
+    std::vector<std::string> ders;
+    const char *status = "NONE";
+    if (h != nullptr && h->conn != nullptr)
+    {
+        std::lock_guard<std::mutex> guard(h->ep->mu);
+        if (h->conn->peerKept)
+        {
+            status = "OK";
+            ders = h->conn->peerDers;
+        }
+        else if (h->conn->state == DtlsConn::HANDSHAKING)
+        {
+            status = "PENDING";
+        }
+    }
+    return peerCertificatesResult(context, status, ders);
 }
 
 // nAddress(which): "L" ours, "R" the peer's: "OK", address, port.
@@ -9713,6 +10919,7 @@ RexxMethod4(RexxArrayObject, sockets_poll, RexxArrayObject, objects, CSTRING, ki
         DtlsHandle *h = nullptr;
         bool ready = false;
         int p1 = -1, p2 = -1;                    // its sockets in the poll
+        std::vector<int> pl;                     // a TCPServerSocket's other addresses (P15)
     };
     std::vector<Item> items(count);
     std::vector<DtlsEndpoint *> eps;             // the DTLS endpoints, each once
@@ -9825,6 +11032,13 @@ RexxMethod4(RexxArrayObject, sockets_poll, RexxArrayObject, objects, CSTRING, ki
             {
                 it.p2 = add(helper, events);
             }
+            for (sock_t l : it.s->listeners)
+            {
+                if (l != BAD_SOCKET)
+                {
+                    it.pl.push_back(add(l, events));
+                }
+            }
         }
     }
     std::vector<int> epPoll(eps.size(), -1);
@@ -9916,6 +11130,13 @@ RexxMethod4(RexxArrayObject, sockets_poll, RexxArrayObject, objects, CSTRING, ki
 #endif
                     it.ready = true;
                 }
+                for (int index : it.pl)
+                {
+                    if ((p[index].revents & any) != 0)
+                    {
+                        it.ready = true;
+                    }
+                }
             }
         }
         else if (it.h != nullptr)
@@ -9982,6 +11203,8 @@ static RexxMethodEntry oosockets_methods[] =
     REXX_METHOD(socket_starttls, socket_starttls),
     REXX_METHOD(socket_starttls_server, socket_starttls_server),
     REXX_METHOD(socket_tlsinfo,  socket_tlsinfo),
+    REXX_METHOD(socket_peer_certificates, socket_peer_certificates),
+    REXX_METHOD(tls_sha256,      tls_sha256),
     REXX_METHOD(server_tls,      server_tls),
     REXX_METHOD(tls_check_identity, tls_check_identity),
     REXX_METHOD(tls_load_certificates, tls_load_certificates),
@@ -10003,6 +11226,8 @@ static RexxMethodEntry oosockets_methods[] =
     REXX_METHOD(dtls_send,       dtls_send),
     REXX_METHOD(dtls_receive,    dtls_receive),
     REXX_METHOD(dtls_info,       dtls_info),
+    REXX_METHOD(dtls_peer_certificates, dtls_peer_certificates),
+    REXX_METHOD(dtls_handshake,  dtls_handshake),
     REXX_METHOD(dtls_address,    dtls_address),
     REXX_METHOD(dtls_option,     dtls_option),
     REXX_METHOD(dtls_buffer_size, dtls_buffer_size),
