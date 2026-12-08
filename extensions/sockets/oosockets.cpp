@@ -75,6 +75,7 @@
 #include <deque>
 #include <map>
 #include <memory>
+#include <random>
 
 #ifdef _WIN32
   // Schannel's SCH_CREDENTIALS and TLS 1.3 are declared for Windows 10 and
@@ -8408,6 +8409,82 @@ RexxMethod0(RexxArrayObject, socket_local_host_name)
     return statusResult(context, "OK", context->String(name));
 }
 
+/*----------------------------------------------------------------------------*/
+/* DNS records (P21's second half)                                            */
+/*                                                                            */
+/* Network~lookup(name, type) asks the name servers itself, in oosockets.cls, */
+/* over a UDPSocket (a TCPSocket when the answer does not fit), and reads the */
+/* answer there: the same code on every system, with the timeouts and HALT of */
+/* those classes, as Java's and Python's DNS clients do. What Rexx cannot     */
+/* get is here: a random question id, and Windows' name servers (on the other */
+/* systems oosockets.cls reads /etc/resolv.conf).                             */
+/*----------------------------------------------------------------------------*/
+
+// nDnsSetup: "OK", an id (0 to 65535, from the system's randomness), and an
+// Array of the name servers' addresses: Windows', those of the interfaces
+// that are up, each once; elsewhere empty.
+RexxMethod0(RexxArrayObject, network_dns_setup)
+{
+    std::random_device rd;
+    unsigned id = (unsigned)rd() & 0xffff;
+    RexxArrayObject servers = context->NewArray(0);
+#ifdef _WIN32
+    ULONG size = 16384;
+    std::vector<char> buf(size);
+    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_UNICAST;
+    ULONG rc = GetAdaptersAddresses(AF_UNSPEC, flags, nullptr, (IP_ADAPTER_ADDRESSES *)buf.data(), &size);
+    if (rc == ERROR_BUFFER_OVERFLOW)
+    {
+        buf.resize(size);
+        rc = GetAdaptersAddresses(AF_UNSPEC, flags, nullptr, (IP_ADAPTER_ADDRESSES *)buf.data(), &size);
+    }
+    if (rc != NO_ERROR)
+    {
+        return errorResult(context, (int)rc);
+    }
+    std::vector<std::string> seen;
+    for (IP_ADAPTER_ADDRESSES *a = (IP_ADAPTER_ADDRESSES *)buf.data(); a != nullptr; a = a->Next)
+    {
+        if (a->OperStatus != IfOperStatusUp)
+        {
+            continue;
+        }
+        for (IP_ADAPTER_DNS_SERVER_ADDRESS *d = a->FirstDnsServerAddress; d != nullptr; d = d->Next)
+        {
+            const struct sockaddr *sa = d->Address.lpSockaddr;
+            if (sa == nullptr)
+            {
+                continue;
+            }
+            // fec0:0:0:ffff::1 to ::3: what Windows lists where an interface
+            // has no IPv6 name server (the old site-local "well-known" ones)
+            if (sa->sa_family == AF_INET6)
+            {
+                const unsigned char *b = ((const struct sockaddr_in6 *)sa)->sin6_addr.s6_addr;
+                if (b[0] == 0xfe && (b[1] & 0xc0) == 0xc0)
+                {
+                    continue;
+                }
+            }
+            std::string text;
+            int port;
+            addressText(sa, text, port);
+            if (text.empty() || std::find(seen.begin(), seen.end(), text) != seen.end())
+            {
+                continue;
+            }
+            seen.push_back(text);
+            context->ArrayAppendString(servers, text.c_str(), text.size());
+        }
+    }
+#endif
+    RexxArrayObject r = context->NewArray(3);
+    context->ArrayAppendString(r, "OK", 2);
+    context->ArrayAppend(r, context->WholeNumber((wholenumber_t)id));
+    context->ArrayAppend(r, servers);
+    return r;
+}
+
 // The IPv4 outgoing interface, by index (0: the system's choice).
 static int setIf4(sock_t fd, unsigned index)
 {
@@ -10036,22 +10113,46 @@ static int dtlsWait(DtlsEndpoint *ep, std::unique_lock<std::mutex> &lk, bool has
 
 /* ---- results ----------------------------------------------------------------- */
 
+// DTLS 1.3's number (OpenSSL 4's DTLS1_3_VERSION; OpenSSL 3's headers have none).
+#ifndef DTLS1_3_VERSION
+  #define DTLS1_3_VERSION 0xfefc
+#endif
+
 static int dtlsMinVersion(const char *v)
 {
-    if (strcmp(v, "1.3") == 0)
-    {
-#ifdef DTLS1_3_VERSION
-        return DTLS1_3_VERSION;
-#else
-        return -1;
-#endif
-    }
-    return DTLS1_2_VERSION;
+    return strcmp(v, "1.3") == 0 ? DTLS1_3_VERSION : DTLS1_2_VERSION;
 }
 
+// Whether the OpenSSL taken has DTLS 1.3 (OpenSSL 4 has, 3.x not): asked at
+// run time, as the version taken is (Rony, 6/12/2026: allowed wherever the
+// library has it; a program can find out with .TLSOptions~openSSLVersion).
+static bool dtls13Here()
+{
+    SSL_CTX *ctx = SSL_CTX_new(DTLS_client_method());
+    if (ctx == nullptr)
+    {
+        return false;
+    }
+    bool has = SSL_CTX_set_min_proto_version(ctx, DTLS1_3_VERSION) == 1;
+    SSL_CTX_free(ctx);
+    return has;
+}
+
+// "DTLS 1.3 is not supported (OpenSSL 3.0.13)": the OpenSSL taken, by its
+// name and version (its version text without the date).
 static RexxArrayObject dtlsUnsupported(RexxMethodContext *context)
 {
-    return errorArray(context, "DTLS 1.3 is not supported (OpenSSL)", "", 0);
+    std::string v = osslVersionText;
+    size_t sp = v.find(' ');
+    if (sp != std::string::npos)
+    {
+        sp = v.find(' ', sp + 1);
+        if (sp != std::string::npos)
+        {
+            v.erase(sp);
+        }
+    }
+    return errorArray(context, "DTLS 1.3 is not supported (" + (v.empty() ? std::string("OpenSSL") : v) + ")", "", 0);
 }
 
 // After a connection has failed (or been closed by its peer, or by us).
@@ -10164,7 +10265,7 @@ RexxMethod4(RexxArrayObject, dtls_connect, CSTRING, host, CSTRING, port, RexxArr
     }
 #endif
     int minProto = bySchannel ? DTLS1_2_VERSION : dtlsMinVersion(minVersion);
-    if (minProto < 0)
+    if (minProto == DTLS1_3_VERSION && !dtls13Here())
     {
         return dtlsUnsupported(context);
     }
@@ -10325,9 +10426,11 @@ RexxMethod3(RexxArrayObject, dtls_listen, CSTRING, port, CSTRING, address, RexxA
         return opensslMissing(context);
     }
     int minProto = dtlsMinVersion(minVersion);
-    if (minProto < 0)
+    if (minProto == DTLS1_3_VERSION)
     {
-        return dtlsUnsupported(context);
+        // DTLSv1_listen, which sends the cookie, cannot do DTLS 1.3 (OpenSSL
+        // 4's manual): a DTLS 1.3 server is P24, for after ooRexx 5.3.0.
+        return errorArray(context, "DTLS 1.3 is not supported by DTLSServerSocket yet", "", 0);
     }
     // An address that is a name is looked up first, a slice at a time:
     // "LOOKUP", and the method is called again (see "Lookups");
@@ -10568,7 +10671,12 @@ RexxMethod2(RexxArrayObject, dtls_handshake, CSELF, cself, double, timeout)
 
 // nReceive(timeout): "OK", data, address, port; "TIMEOUT"; "AGAIN" and
 // the seconds left; or an error ("EOF" as its name once the peer closed).
-RexxMethod2(RexxArrayObject, dtls_receive, CSELF, cself, double, timeout)
+// nReceive(timeout), nPeek(timeout): the next datagram, decrypted (peek:
+// left where it is, for the next receive or peek; DTLS keeps each datagram
+// decrypted in app, so peeking is not taking: P6, Rony's 4.3 of 6/12/2026).
+// On a client a DTLSServerSocket accepted, the first one waits for its
+// handshake, as the first send does.
+static RexxArrayObject dtlsReceive(RexxMethodContext *context, void *cself, double timeout, bool peek)
 {
     DtlsHandle *h = handleOf(cself);
     if (h == nullptr || h->conn == nullptr)
@@ -10589,7 +10697,10 @@ RexxMethod2(RexxArrayObject, dtls_receive, CSELF, cself, double, timeout)
     if (!c->app.empty())
     {
         std::string d = c->app.front();
-        c->app.pop_front();
+        if (!peek)
+        {
+            c->app.pop_front();
+        }
         std::string host;
         int port = 0;
         addressText((struct sockaddr *)&c->peer, host, port);
@@ -10613,6 +10724,16 @@ RexxMethod2(RexxArrayObject, dtls_receive, CSELF, cself, double, timeout)
         return statusResult(context, "AGAIN", context->DoubleToObject(secondsLeft(hasDeadline, deadline)));
     }
     return closedResult(context);
+}
+
+RexxMethod2(RexxArrayObject, dtls_receive, CSELF, cself, double, timeout)
+{
+    return dtlsReceive(context, cself, timeout, false);
+}
+
+RexxMethod2(RexxArrayObject, dtls_peek, CSELF, cself, double, timeout)
+{
+    return dtlsReceive(context, cself, timeout, true);
 }
 
 // nInfo: "OK", protocol ("DTLSv1.2"), cipher.
@@ -10658,8 +10779,11 @@ RexxMethod1(RexxArrayObject, dtls_peer_certificates, CSELF, cself)
             status = "OK";
             ders = h->conn->peerDers;
         }
-        else if (h->conn->state == DtlsConn::HANDSHAKING)
+        else if (h->conn->state == DtlsConn::HANDSHAKING || h->conn->state == DtlsConn::FAILED)
         {
+            // Its handshake not over, or failed (perhaps already, driven by
+            // another wait on the server's socket): peerCertificate makes it,
+            // and says why it failed (rarely seen: CI, 7/12/2026).
             status = "PENDING";
         }
     }
@@ -11177,6 +11301,7 @@ static RexxMethodEntry oosockets_methods[] =
     REXX_METHOD(socket_interfaces, socket_interfaces),
     REXX_METHOD(socket_local_addresses, socket_local_addresses),
     REXX_METHOD(socket_local_host_name, socket_local_host_name),
+    REXX_METHOD(network_dns_setup, network_dns_setup),
     REXX_METHOD(socket_connect_more, socket_connect_more),
     REXX_METHOD(socket_tls_more, socket_tls_more),
     REXX_METHOD(socket_adopt,    socket_adopt),
@@ -11225,6 +11350,7 @@ static RexxMethodEntry oosockets_methods[] =
     REXX_METHOD(dtls_adopt,      dtls_adopt),
     REXX_METHOD(dtls_send,       dtls_send),
     REXX_METHOD(dtls_receive,    dtls_receive),
+    REXX_METHOD(dtls_peek,       dtls_peek),
     REXX_METHOD(dtls_info,       dtls_info),
     REXX_METHOD(dtls_peer_certificates, dtls_peer_certificates),
     REXX_METHOD(dtls_handshake,  dtls_handshake),
