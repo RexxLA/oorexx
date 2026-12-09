@@ -985,6 +985,18 @@ bool RexxActivation::processTraps()
                     {
                         activity->requestAccess();
                     }
+                    // a CATCH clause of one of our blocks has caught a
+                    // condition raised by the handler (an error in a CALL ON
+                    // handler, a SIGNAL ON trap whose label is missing): go
+                    // on with the clause, as run() does.  The traps still in
+                    // the queue stay there (bug #2210)
+                    if (catchBlock != OREF_NULL)
+                    {
+                        activity->unwindToFrame(this);
+                        stack.clear();
+                        processCatch();
+                        return caught;
+                    }
                 }
             }
             if (ex) // if we've had a delayed throw, execute it now
@@ -2827,6 +2839,14 @@ bool RexxActivation::trap(RexxString *condition, DirectoryClass *exceptionObject
             activity->callHaltClearExit(this);
         }
         exceptionObject->put(GlobalNames::CATCH, GlobalNames::INSTRUCTION);
+        // the traps pending in the INTERPRET levels that the unwind ends
+        // belong to the code that runs them, as for a SIGNAL ON trap
+        // below (bug #2211)
+        for (RexxActivation *level = this; level != catchOwner && level->isInterpret(); level = level->parent)
+        {
+            level->parent->mergeTraps(level->conditionQueue);
+            level->conditionQueue = OREF_NULL;
+        }
         // the activation that owns the block jumps to the clause once the
         // unwind reaches it (see processCatch())
         catchOwner->catchBlock = catchingBlock;
