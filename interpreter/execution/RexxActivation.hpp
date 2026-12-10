@@ -170,6 +170,9 @@ class RexxActivation : public ActivationBase
    }
 
    inline bool isInterpret() { return activationContext == INTERPRET; }
+   // a line typed at an interactive trace pause of this activation is
+   // running (this is the paused code, not the code of the pause)
+   inline bool isPausedForDebug() { return debugPause && !(isInterpret() && parent != OREF_NULL && parent->debugPause); }
    inline bool isInternalCall() { return activationContext == INTERNALCALL; }
    inline bool isMethod() { return activationContext == METHODCALL; }
    inline bool isRoutine() { return activationContext == EXTERNALCALL; }
@@ -195,10 +198,11 @@ class RexxActivation : public ActivationBase
    void              autoExpose(RexxVariableBase **variables, size_t count);
    void              setTrace(const TraceSetting &);
    void              setTrace(RexxString *);
-   void              raise(RexxString *, RexxObject *, RexxString *, RexxObject *, RexxObject *, DirectoryClass *);
+   void              raise(RexxString *, RexxObject *, RexxString *, RexxObject *, RexxObject *, DirectoryClass *, DirectoryClass *location = OREF_NULL);
    void              toggleAddress();
    void              guardOn();
-   void              raiseExit(RexxString *, RexxObject *, RexxString *, RexxObject *, RexxObject *, DirectoryClass *);
+   void              raiseExit(RexxString *, RexxObject *, RexxString *, RexxObject *, RexxObject *, DirectoryClass *, DirectoryClass *location = OREF_NULL);
+   bool              raiseNeedsLocation(RexxString *, DirectoryClass *);
    bool              raiseBecomesError(RexxString *condition, DirectoryClass *conditionobj);
    ActivationBase  * senderActivation(RexxString *conditionName);
    RexxActivation  * external();
