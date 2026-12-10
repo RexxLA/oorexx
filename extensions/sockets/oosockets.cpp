@@ -139,6 +139,10 @@
   #include <fcntl.h>
   #include <unistd.h>
   #include <sys/un.h>
+  #include <sys/ioctl.h>                 // SIOCATMARK (P5)
+  #if defined(__sun)
+    #include <sys/sockio.h>               // SIOCATMARK there
+  #endif
   #include <sys/stat.h>
   typedef struct sockaddr_un UnixAddr;     // Unix domain sockets (P16)
   typedef int sock_t;
@@ -163,6 +167,8 @@
 
 #ifdef __APPLE__
   #include <AvailabilityMacros.h>          // MAC_OS_X_VERSION_MAX_ALLOWED: the SDK's age
+  #include <libproc.h>                     // proc_pidfdinfo: whether a socket listens (P13)
+  #include <sys/select.h>                  // select: urgent data (P5)
   #include <Security/Security.h>
   // An older SDK (SourceForge's macOS 10 builder) does not declare what came
   // with macOS 10.14: SecTrustEvaluateWithError. It is called only when the SDK
@@ -234,10 +240,34 @@ struct Question
     int socktype = 0;
     int protocol = 0;
     int flags = 0;
+    int family = AF_UNSPEC;            // AF_INET6 or AF_INET: one family's (RFC 8305)
     bool retryPlain = false;           // without AI_ADDRCONFIG if nothing is found with it
     struct sockaddr_storage sa;
     socklen_type saLen = 0;
     int delayMs = 0;                   // the tests': see lookupTestDelay
+};
+
+struct Lookup;
+
+// The lookups of a host to connect to (see connectLookups). A name is looked
+// up for each family at the same time (RFC 8305, section 3): part 0 asks for
+// its IPv6 addresses, part 1 for its IPv4 ones, and part 2, if neither has
+// any with AI_ADDRCONFIG, for both without it. An address, or a name that
+// is not split, has part 0 alone, the question as it is.
+struct HostLookup
+{
+    bool split = false;
+    Question q[3];
+    std::shared_ptr<Lookup> a[3];
+    // each part: 0 not asked, 1 under way, 2 answered (in a), 3 ended: its
+    // addresses taken, or its error in rc
+    int state[3] = {0, 0, 0};
+    int rc[3] = {0, 0, 0};
+    bool waiting = false;              // IPv4's answer waits for IPv6's (until waitEnd)
+    std::chrono::steady_clock::time_point waitEnd;
+    bool done = false;                 // every part has ended
+    bool hadAddr = false;
+    int err = 0;                       // when done without addresses: the error
 };
 
 struct Lookup
@@ -341,18 +371,14 @@ struct Sock : PeerCheck
     // TCP connect in progress (socket_connect, socket_connect_more)
     bool lookingUp = false;            // the hosts are still being looked up (connectLookups)
     bool hostList = false;             // several hosts, tried in the order given
-    std::vector<Question> hostQs;      // their lookups, and the local address's
-    std::vector<std::shared_ptr<Lookup> > hostAs;
+    std::vector<HostLookup> hosts;     // their lookups, and the local address's
     bool hasLocalQ = false;
     Question localQ;
     std::shared_ptr<Lookup> localA;
     std::string localName;
-    // Each host's lookup: 0 under way, 1 answered and its addresses (or its
-    // error, hostRcs) taken. The local address's the same (localDone). The
+    // The local address's lookup: answered and its address taken. The
     // attempts start with the first host that has addresses; the others'
     // join them as they come (P21, Rony's point 5).
-    std::vector<char> hostDone;
-    std::vector<int> hostRcs;
     bool localDone = false;
     bool hadAddr = false;              // some host had an address
     // Without a connectTimeout, the lookups have until here
@@ -868,7 +894,7 @@ static void lookupRun(Lookup &l)
     }
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
+    hints.ai_family = l.q.family;
     hints.ai_socktype = l.q.socktype;
     hints.ai_protocol = l.q.protocol;
     hints.ai_flags = l.q.flags;
@@ -960,20 +986,19 @@ static void keepLibraryLoaded()
 #endif
 }
 
-// OOSOCKETS_TEST_LOOKUP_DELAY: for the tests only, the milliseconds a lookup
-// that has a thread waits before it asks, so that a slow lookup can be had
-// on any machine ("localhost" takes no time).
-static int lookupTestDelay()
+// A number of milliseconds (1 to 60000) in an environment variable of the
+// tests', or 0.
+static int testMs(const char *variable)
 {
     char buf[32] = "";
 #ifdef _WIN32
-    DWORD n = GetEnvironmentVariableA("OOSOCKETS_TEST_LOOKUP_DELAY", buf, sizeof(buf));
+    DWORD n = GetEnvironmentVariableA(variable, buf, sizeof(buf));
     if (n == 0 || n >= sizeof(buf))
     {
         return 0;
     }
 #else
-    const char *v = getenv("OOSOCKETS_TEST_LOOKUP_DELAY");
+    const char *v = getenv(variable);
     if (v == nullptr || strlen(v) >= sizeof(buf))
     {
         return 0;
@@ -984,11 +1009,27 @@ static int lookupTestDelay()
     return ms > 0 && ms <= 60000 ? ms : 0;
 }
 
-// One step of a lookup, SLICE_MS at most (no wait at all if wait is false):
-// 1 answered (out has the answer: rc, found, canonical, name); 2 not yet,
-// to be called again with the same question; 0 the deadline came.
+// OOSOCKETS_TEST_LOOKUP_DELAY: for the tests only, the milliseconds a lookup
+// that has a thread waits before it asks, so that a slow lookup can be had
+// on any machine ("localhost" takes no time); OOSOCKETS_TEST_LOOKUP_DELAY_IPV6,
+// the milliseconds more of a lookup of IPv6 addresses alone (RFC 8305's
+// resolution delay: see connectLookups).
+static int lookupTestDelay(int family)
+{
+    int ms = testMs("OOSOCKETS_TEST_LOOKUP_DELAY");
+    if (family == AF_INET6)
+    {
+        ms += testMs("OOSOCKETS_TEST_LOOKUP_DELAY_IPV6");
+    }
+    return ms;
+}
+
+// One step of a lookup, SLICE_MS at most, or maxWaitMs if it is less (no
+// wait at all if wait is false): 1 answered (out has the answer: rc, found,
+// canonical, name); 2 not yet, to be called again with the same question; 0
+// the deadline came.
 static int lookupStep(const Question &question, bool wait, bool hasDeadline, Clock::time_point deadline,
-                      std::shared_ptr<Lookup> &out)
+                      std::shared_ptr<Lookup> &out, int maxWaitMs = SLICE_MS)
 {
     std::shared_ptr<Lookup> l = std::make_shared<Lookup>();
     l->q = question;
@@ -1015,7 +1056,7 @@ static int lookupStep(const Question &question, bool wait, bool hasDeadline, Clo
             return 1;
         }
     }
-    l->q.delayMs = lookupTestDelay();
+    l->q.delayMs = lookupTestDelay(q.family);
     std::string key = (q.reverse ? "R" : "A");
     if (q.reverse)
     {
@@ -1024,7 +1065,8 @@ static int lookupStep(const Question &question, bool wait, bool hasDeadline, Clo
     }
     else
     {
-        key += std::to_string(q.socktype) + "," + std::to_string(q.protocol) + "," + std::to_string(q.flags) + "," +
+        key += std::to_string(q.family) + "," +
+               std::to_string(q.socktype) + "," + std::to_string(q.protocol) + "," + std::to_string(q.flags) + "," +
                (q.retryPlain ? "1" : "0") + "," + std::to_string(q.delayMs) + "," + q.port + "," +
                (q.hasPort ? "1" : "0") + "," + q.host;
     }
@@ -1088,9 +1130,10 @@ static int lookupStep(const Question &question, bool wait, bool hasDeadline, Clo
         if (!l->done && wait)
         {
             int ms = msLeft(hasDeadline, deadline);
-            if (ms < 0 || ms > SLICE_MS)
+            int most = maxWaitMs < SLICE_MS ? (maxWaitMs < 1 ? 1 : maxWaitMs) : SLICE_MS;
+            if (ms < 0 || ms > most)
             {
-                ms = SLICE_MS;
+                ms = most;
             }
             l->cv.wait_for(lock, std::chrono::milliseconds(ms), [&l] { return l->done; });
         }
@@ -1635,6 +1678,26 @@ static bool sniMatches(const std::string &pattern, const std::string &host)
                                                                 std::string::npos) == 0;
     }
     return h == pattern;
+}
+
+// Which of a client's certificates (P20 (e)) to present to a server that
+// asks for one: the first whose chain (each certificate's issuer and
+// subject, DER: names) has one of the authorities the server named (DER);
+// the first one when none has, or the server named none (Schannel shows a
+// TLS 1.3 server's none).
+static size_t clientChoose(const std::vector<std::vector<std::string>> &names, const std::vector<std::string> &named)
+{
+    for (size_t i = 0; i < names.size(); i++)
+    {
+        for (const std::string &n : names[i])
+        {
+            if (std::find(named.begin(), named.end(), n) != named.end())
+            {
+                return i;
+            }
+        }
+    }
+    return 0;
 }
 
 #ifdef _WIN32
@@ -2624,6 +2687,7 @@ static bool isAddress(const std::string &host)
 static bool winLoadCertificates(const std::string &data, const char *password, std::vector<std::string> &ders,
                                 std::string &why);
 static bool winCheckIdentity(const char *file, const char *password, std::string &der, std::string &why);
+static bool schClientChoose(Sch *c, std::string &why);
 static bool useSchannel();
 #endif
 
@@ -2878,6 +2942,12 @@ struct Sch
     // Schannel reads it); the name the client asked for (SNI); the protocol
     // chosen for it (ALPN), the only one Schannel is offered.
     std::string alpnWire;
+    // P20 (e). A client with several certificates: all of them, none in its
+    // credentials until the server asks (schClientChoose); and what its
+    // credentials were acquired with, to acquire them again with one.
+    std::vector<TlsIdentity> clientIds;
+    DWORD credEnabled = 0;
+    bool credLegacy = false;
     std::shared_ptr<SchCred> first;
     bool helloRead = false;
     std::string serverName;
@@ -3450,6 +3520,18 @@ static SchWant schHandshake(Sock *s, Sch *c, SchOutcome &o)
         if (st == SEC_I_INCOMPLETE_CREDENTIALS || st == SEC_I_CONTINUE_NEEDED || st == SEC_E_OK)
         {
             schIssuerNames(c);                // the authorities the server named, if it asked
+        }
+        if (st == SEC_I_INCOMPLETE_CREDENTIALS && !c->clientIds.empty() && !c->identity)
+        {
+            // the server asks for a certificate of ours, and we have several
+            // (P20 (e)): the one for the authorities it named; asked again
+            std::string why;
+            c->out += tok;
+            if (!schClientChoose(c, why))
+            {
+                c->failed = SEC_E_NO_CREDENTIALS;
+            }
+            continue;
         }
         if (st == SEC_I_INCOMPLETE_CREDENTIALS && rounds < 16)
         {
@@ -4859,6 +4941,23 @@ static SECURITY_STATUS schClientCredentials(Sch *c, DWORD enabled, bool legacyOn
                                             std::string &why)
 {
     DWORD flags = SCH_USE_STRONG_CRYPTO | SCH_CRED_NO_DEFAULT_CREDS | SCH_CRED_MANUAL_CRED_VALIDATION;
+    if (t.ids.size() > 1)
+    {
+        // several (P20 (e)): chosen when the server asks (schClientChoose)
+        for (const TlsIdentity &one : t.ids)
+        {
+            std::string der;
+            if (!winCheckIdentity(one.file.c_str(), one.password.c_str(), der, why))
+            {
+                why = "cannot use " + one.file + ": " + why;
+                return SEC_E_NO_CREDENTIALS;
+            }
+        }
+        c->clientIds = t.ids;
+        c->credEnabled = enabled;
+        c->credLegacy = legacyOnly;
+        return schCredentials(SECPKG_CRED_OUTBOUND, flags, enabled, nullptr, c->cred, legacyOnly);
+    }
     if (t.file.empty())
     {
         return schCredentials(SECPKG_CRED_OUTBOUND, flags, enabled, nullptr, c->cred, legacyOnly);
@@ -4880,6 +4979,50 @@ static SECURITY_STATUS schClientCredentials(Sch *c, DWORD enabled, bool legacyOn
     }
     c->identity = id;
     return st;
+}
+
+// The server asks a client with several certificates for one (P20 (e)):
+// the one for the authorities it named (c->issuers: TLS 1.2's; Schannel
+// shows none of TLS 1.3's), in new credentials. False and why if it cannot
+// be used.
+static bool schClientChoose(Sch *c, std::string &why)
+{
+    std::vector<std::vector<std::string>> names;
+    for (const TlsIdentity &one : c->clientIds)
+    {
+        std::vector<std::string> n;
+        std::string data;
+        WinIdentity id;
+        if (readFile(one.file.c_str(), data, why) && winIdentity(data, one.password.c_str(), false, id, why))
+        {
+            PCCERT_CONTEXT x = nullptr;
+            while ((x = CertEnumCertificatesInStore(id.store, x)) != nullptr)
+            {
+                n.push_back(std::string((const char *)x->pCertInfo->Issuer.pbData, x->pCertInfo->Issuer.cbData));
+                n.push_back(std::string((const char *)x->pCertInfo->Subject.pbData, x->pCertInfo->Subject.cbData));
+            }
+        }
+        names.push_back(n);
+    }
+    const TlsIdentity &one = c->clientIds[clientChoose(names, c->issuers)];
+    std::string data;
+    std::shared_ptr<WinIdentity> id = std::make_shared<WinIdentity>();
+    if (!readFile(one.file.c_str(), data, why) || !winIdentity(data, one.password.c_str(), true, *id, why))
+    {
+        why = "cannot use " + one.file + ": " + why;
+        return false;
+    }
+    DWORD flags = SCH_USE_STRONG_CRYPTO | SCH_CRED_NO_DEFAULT_CREDS | SCH_CRED_MANUAL_CRED_VALIDATION;
+    std::shared_ptr<SchCred> cred;
+    SECURITY_STATUS st = schCredentials(SECPKG_CRED_OUTBOUND, flags, c->credEnabled, id->cert, cred, c->credLegacy);
+    if (st != SEC_E_OK)
+    {
+        why = "cannot use " + one.file + ": Schannel cannot use it: " + secText(st);
+        return false;
+    }
+    c->cred = cred;
+    c->identity = id;
+    return true;
 }
 
 // TLSOptions~certificate's check, by Windows: the file has a certificate and
@@ -4993,6 +5136,8 @@ static void setTrust(RexxMethodContext *context, SSL_CTX *ctx, RexxArrayObject t
 
 static bool useIdentity(SSL_CTX *ctx, const char *file, const char *password, std::string &why);
 
+static bool clientIdentities(SSL_CTX *ctx, const TlsSettings &t, std::string &why);
+
 // A client's context: the server's certificate is checked (setTrust), and
 // the client's own (TLSOptions~certificate), if it has one, is there for a
 // server that asks for it; nullptr and why if that one cannot be used.
@@ -5011,6 +5156,17 @@ static SSL_CTX *clientContext(RexxMethodContext *context, const SSL_METHOD *meth
     if (!alpn.empty())
     {
         SSL_CTX_set_alpn_protos(ctx, (const unsigned char *)alpn.data(), (unsigned int)alpn.size());
+    }
+    if (t.ids.size() > 1)
+    {
+        // several (P20 (e)): the one for the authorities the server names,
+        // chosen when it asks (clientCertSelect)
+        if (!clientIdentities(ctx, t, why))
+        {
+            SSL_CTX_free(ctx);
+            return nullptr;
+        }
+        return ctx;
     }
     if (!t.file.empty() && !useIdentity(ctx, t.file.c_str(), t.password.c_str(), why))
     {
@@ -5152,16 +5308,34 @@ static bool useIdentity(SSL_CTX *ctx, const char *file, const char *password, st
 // with it): the protocols it speaks (ALPN, as alpnWire makes them); and,
 // on the context of its first certificate, every certificate's names and
 // the contexts of the others (SNI), each of which it holds a reference to.
+struct ClientIdentity
+{
+    X509 *leaf = nullptr;
+    EVP_PKEY *key = nullptr;
+    std::vector<X509 *> chain;
+    std::vector<std::string> names;    // every certificate's issuer and subject (DER)
+};
+
 struct CtxExtra
 {
     std::string alpn;
     std::vector<TlsIdentity> ids;      // [0] this context's
     std::vector<SSL_CTX *> others;     // ids[1], ids[2], ...
+    std::vector<ClientIdentity> clients;   // a client's several certificates (P20 (e))
     ~CtxExtra()
     {
         for (SSL_CTX *c : others)
         {
             SSL_CTX_free(c);
+        }
+        for (ClientIdentity &c : clients)
+        {
+            X509_free(c.leaf);
+            EVP_PKEY_free(c.key);
+            for (X509 *x : c.chain)
+            {
+                X509_free(x);
+            }
         }
     }
 };
@@ -5316,6 +5490,93 @@ static SSL_CTX *serverContext(RexxMethodContext *context, const TlsSettings &t, 
     SSL_CTX_set_tlsext_servername_callback(ctx, sniSelect);
     SSL_CTX_set_tlsext_servername_arg(ctx, x);
     return ctx;
+}
+
+// A certificate's issuer and subject, DER, for clientChoose.
+static void sslCertNames(X509 *x, std::vector<std::string> &names)
+{
+    const struct X509_name_st *both[2] = { X509_get_issuer_name(x), X509_get_subject_name(x) };
+    for (const struct X509_name_st *n : both)
+    {
+        unsigned char *der = nullptr;
+        int len = n != nullptr ? i2d_X509_NAME(n, &der) : 0;
+        if (len > 0)
+        {
+            names.push_back(std::string((const char *)der, (size_t)len));
+            OPENSSL_free(der);
+        }
+    }
+}
+
+// A client asked for a certificate, with several (P20 (e)): the one for the
+// authorities the server named, its key and its chain, on this connection.
+static int clientCertSelect(SSL *ssl, void *arg)
+{
+    CtxExtra *x = (CtxExtra *)arg;
+    if (x->clients.empty())
+    {
+        return 1;
+    }
+    std::vector<std::string> named;
+    sslIssuerNames(ssl, named);
+    std::vector<std::vector<std::string>> names;
+    for (const ClientIdentity &c : x->clients)
+    {
+        names.push_back(c.names);
+    }
+    const ClientIdentity &c = x->clients[clientChoose(names, named)];
+    if (SSL_use_certificate(ssl, c.leaf) != 1 || SSL_use_PrivateKey(ssl, c.key) != 1)
+    {
+        return 0;
+    }
+    for (X509 *ch : c.chain)
+    {
+        SSL_add1_chain_cert(ssl, ch);
+    }
+    return 1;
+}
+
+// A client's several certificates, read (each one checked as useIdentity
+// checks it), kept in the context's CtxExtra for clientCertSelect. False
+// and why ("cannot use file: ...") if one cannot be used.
+static bool clientIdentities(SSL_CTX *ctx, const TlsSettings &t, std::string &why)
+{
+    CtxExtra *x = new CtxExtra();
+    SSL_CTX_set_ex_data(ctx, ctxExtraIndex(), x);       // freed with ctx
+    for (const TlsIdentity &id : t.ids)
+    {
+        SSL_CTX *check = SSL_CTX_new(TLS_client_method());
+        bool ok = useIdentity(check, id.file.c_str(), id.password.c_str(), why);
+        SSL_CTX_free(check);
+        std::string data;
+        std::vector<X509 *> certs;
+        EVP_PKEY *key = nullptr;
+        if (!ok || !readFile(id.file.c_str(), data, why) || !loadCertificates(data, id.password.c_str(), certs, &key, why)
+            || certs.empty() || key == nullptr)
+        {
+            for (X509 *c : certs)
+            {
+                X509_free(c);
+            }
+            EVP_PKEY_free(key);
+            why = "cannot use " + id.file + ": " + (why.empty() ? std::string("no certificate") : why);
+            return false;
+        }
+        ClientIdentity c;
+        c.leaf = certs[0];
+        c.key = key;
+        for (size_t i = 0; i < certs.size(); i++)
+        {
+            sslCertNames(certs[i], c.names);
+            if (i > 0)
+            {
+                c.chain.push_back(certs[i]);
+            }
+        }
+        x->clients.push_back(c);
+    }
+    SSL_CTX_set_cert_cb(ctx, clientCertSelect, x);
+    return true;
 }
 
 // TLSOptions~nCheckIdentity(file, password): "OK" and the certificate (DER)
@@ -5762,6 +6023,10 @@ static RexxArrayObject tlsSend(RexxMethodContext *context, Sock *s, const char *
 // tried as well; an attempt that fails makes the next one start at once;
 // the first connection made wins, and the others are closed.
 static const int ATTEMPT_DELAY_MS = 250;     // RFC 8305, section 5
+// A name's IPv6 and IPv4 addresses are looked up at the same time; when the
+// IPv4 ones come first, they wait this long for the IPv6 ones before they
+// are tried (see connectLookups).
+static const int RESOLUTION_DELAY_MS = 50;   // RFC 8305, section 3
 
 // The addresses of each family in the resolver's order, the families
 // alternating, the first address's family first (RFC 8305, section 4).
@@ -5944,6 +6209,140 @@ static void endAttempts(Sock *s, sock_t keep = BAD_SOCKET)
     s->trying.clear();
 }
 
+// The lookups of a host to connect to: a name's, one for each family.
+static HostLookup hostLookup(const char *host, const char *port)
+{
+    HostLookup h;
+    Question q = addressQuestion(host, port, SOCK_STREAM, IPPROTO_TCP, AI_ADDRCONFIG, true);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_flags = AI_NUMERICHOST;
+    struct addrinfo *list = nullptr;
+    if (getaddrinfo(host, nullptr, &hints, &list) == 0)
+    {
+        freeaddrinfo(list);
+        h.q[0] = q;                    // an address: nothing to split
+        return h;
+    }
+    h.split = true;
+    h.q[0] = q;
+    h.q[0].family = AF_INET6;
+    h.q[0].retryPlain = false;
+    h.q[1] = h.q[0];
+    h.q[1].family = AF_INET;
+    h.q[2] = q;
+    h.q[2].flags = q.flags & ~AI_ADDRCONFIG;
+    h.q[2].retryPlain = false;
+    return h;
+}
+
+// What getaddrinfo answers when AI_ADDRCONFIG may have hidden the addresses
+// (see lookupRun).
+static bool maybeHidden(int rc)
+{
+    return rc == EAI_NONAME || rc == EAI_AGAIN || rc == EAI_FAIL
+#ifdef EAI_ADDRFAMILY
+        || rc == EAI_ADDRFAMILY
+#endif
+        ;
+}
+
+// A name's lookup for each family has ended, neither with addresses, as if
+// AI_ADDRCONFIG had hidden them: it is asked again without it (part 2).
+static bool hiddenBoth(const HostLookup &h)
+{
+    return h.split && h.state[0] == 3 && h.state[1] == 3 && !h.hadAddr && maybeHidden(h.rc[0]) &&
+           maybeHidden(h.rc[1]);
+}
+
+// An error that says something of the name, not of the family or the
+// lookups' limit.
+static bool definite(int rc)
+{
+    return rc != 0 && rc != LOOKUP_TIMED_OUT
+#ifdef EAI_ADDRFAMILY
+        && rc != EAI_ADDRFAMILY
+#endif
+        ;
+}
+
+// A host's addresses join those to be tried (s->addrs): before the
+// addresses, not tried yet, of the hosts that come after it; in a second
+// round (connectStep), at the end. Those of the host that are not tried
+// yet (the other family's, looked up before) are taken out and come back
+// with these, IPv6's first, the families alternating but in a list of
+// hosts (RFC 8305, section 3: a family's addresses that come once the
+// attempts have begun join them).
+static void takeAddresses(Sock *s, size_t host, const std::vector<Found> &found)
+{
+    std::vector<struct sockaddr_storage> addrs;
+    std::vector<socklen_type> lens;
+    for (const Found &f : found)
+    {
+        addrs.push_back(f.addr);
+        lens.push_back(f.len);
+    }
+    size_t at = s->addrs.size();
+    if (s->retryFrom == 0)
+    {
+        std::vector<struct sockaddr_storage> before;
+        std::vector<socklen_type> beforeLens;
+        for (size_t j = s->nextAddr; j < s->addrs.size(); )
+        {
+            if (s->addrHost[j] == host)
+            {
+                before.push_back(s->addrs[j]);
+                beforeLens.push_back(s->addrLens[j]);
+                s->addrs.erase(s->addrs.begin() + j);
+                s->addrLens.erase(s->addrLens.begin() + j);
+                s->addrHost.erase(s->addrHost.begin() + j);
+            }
+            else
+            {
+                j++;
+            }
+        }
+        if (!before.empty())
+        {
+            addrs.insert(addrs.end(), before.begin(), before.end());
+            lens.insert(lens.end(), beforeLens.begin(), beforeLens.end());
+            std::vector<struct sockaddr_storage> a;
+            std::vector<socklen_type> l;
+            for (int pass = 0; pass < 2; pass++)
+            {
+                for (size_t j = 0; j < addrs.size(); j++)
+                {
+                    if ((addrs[j].ss_family == AF_INET6) == (pass == 0))
+                    {
+                        a.push_back(addrs[j]);
+                        l.push_back(lens[j]);
+                    }
+                }
+            }
+            addrs.swap(a);
+            lens.swap(l);
+        }
+        at = s->addrs.size();
+        for (size_t j = s->nextAddr; j < s->addrs.size(); j++)
+        {
+            if (s->addrHost[j] > host)
+            {
+                at = j;
+                break;
+            }
+        }
+    }
+    if (!s->hostList)
+    {
+        interleave(addrs, lens);
+    }
+    s->addrs.insert(s->addrs.begin() + at, addrs.begin(), addrs.end());
+    s->addrLens.insert(s->addrLens.begin() + at, lens.begin(), lens.end());
+    s->addrHost.insert(s->addrHost.begin() + at, addrs.size(), host);
+    s->hadAddr = true;
+}
+
 // The lookups of a connect (P21): the hosts' addresses, and the local
 // address's, looked up at the same time, within the connect's deadline or,
 // without one, the lookups' own limit. What has been answered is taken: a
@@ -5964,7 +6363,10 @@ static RexxArrayObject connectLookups(RexxMethodContext *context, Sock *s, bool 
 {
     bool hasLimit = hasDeadline || s->hasLookupLimit;
     Clock::time_point limit = hasDeadline ? deadline : s->lookupLimit;
-    for (int pass = 0; pass < 2; pass++)
+    // The earliest end of a host's resolution delay: no wait goes past it.
+    bool hasWait = false;
+    Clock::time_point waitEnd;
+    for (int pass = 0; pass < 3; pass++)
     {
         bool wait = pass == 1;         // the first lookup under way is waited for
         bool pending = false;
@@ -6003,15 +6405,30 @@ static RexxArrayObject connectLookups(RexxMethodContext *context, Sock *s, bool 
             }
         }
         bool localReady = !s->hasLocalQ || s->localDone;
-        for (size_t i = 0; i < s->hostQs.size(); i++)
+        for (size_t i = 0; i < s->hosts.size(); i++)
         {
-            if (s->hostDone[i])
+            HostLookup &h = s->hosts[i];
+            if (h.done)
             {
                 continue;
             }
-            if (!s->hostAs[i])
+            int parts = h.split ? 3 : 1;
+            for (int k = 0; k < parts; k++)
             {
-                int st = lookupStep(s->hostQs[i], wait, hasLimit, limit, s->hostAs[i]);
+                if (h.state[k] == 0 && (k < 2 || hiddenBoth(h)))
+                {
+                    h.state[k] = 1;    // part 2: neither family had addresses with AI_ADDRCONFIG
+                }
+                if (h.state[k] != 1)
+                {
+                    continue;
+                }
+                int ms = SLICE_MS;
+                if (hasWait)
+                {
+                    ms = (int)std::chrono::duration_cast<std::chrono::milliseconds>(waitEnd - Clock::now()).count();
+                }
+                int st = lookupStep(h.q[k], wait, hasLimit, limit, h.a[k], ms);
                 if (st != 1)
                 {
                     wait = false;      // it was waited for
@@ -6022,16 +6439,19 @@ static RexxArrayObject connectLookups(RexxMethodContext *context, Sock *s, bool 
                 }
                 if (st == 0)
                 {
-                    // The lookups' own limit: this host is given up, the
+                    // The lookups' own limit: this question is given up, the
                     // others, and the attempts under way, go on.
-                    s->hostRcs[i] = LOOKUP_TIMED_OUT;
-                    s->hostDone[i] = 1;
-                    continue;
+                    h.rc[k] = LOOKUP_TIMED_OUT;
+                    h.a[k].reset();
+                    h.state[k] = 3;
                 }
-                if (st != 1)
+                else if (st == 1)
+                {
+                    h.state[k] = 2;
+                }
+                else
                 {
                     pending = true;
-                    continue;
                 }
             }
             if (!localReady)
@@ -6039,42 +6459,73 @@ static RexxArrayObject connectLookups(RexxMethodContext *context, Sock *s, bool 
                 pending = true;        // answered, taken once the local address is
                 continue;
             }
-            const Lookup &a = *s->hostAs[i];
-            s->hostRcs[i] = a.rc != 0 ? a.rc : (a.found.empty() ? EAI_NONAME : 0);
-            if (s->hostRcs[i] == 0)
+            for (int k = 0; k < parts; k++)
             {
-                // Before the addresses, not tried yet, of the hosts that come
-                // after this one; in a second round (connectStep), at the end.
-                size_t at = s->addrs.size();
-                if (s->retryFrom == 0)
+                if (h.state[k] != 2)
                 {
-                    for (size_t j = s->nextAddr; j < s->addrs.size(); j++)
+                    continue;
+                }
+                if (k == 1 && h.state[0] == 1 && h.a[1]->rc == 0 && !h.a[1]->found.empty())
+                {
+                    // RFC 8305's resolution delay (section 3): IPv4's
+                    // addresses wait a little for IPv6's, which are tried
+                    // first; then they are tried, and IPv6's join them
+                    // when they come.
+                    Clock::time_point now = Clock::now();
+                    if (!h.waiting)
                     {
-                        if (s->addrHost[j] > i)
+                        h.waiting = true;
+                        int delay = testMs("OOSOCKETS_TEST_RESOLUTION_DELAY");
+                        h.waitEnd = now + std::chrono::milliseconds(delay > 0 ? delay : RESOLUTION_DELAY_MS);
+                    }
+                    if (now < h.waitEnd)
+                    {
+                        if (!hasWait || h.waitEnd < waitEnd)
                         {
-                            at = j;
-                            break;
+                            hasWait = true;
+                            waitEnd = h.waitEnd;
                         }
+                        pending = true;
+                        continue;
                     }
                 }
-                std::vector<struct sockaddr_storage> found;
-                std::vector<socklen_type> lens;
-                for (const Found &f : a.found)
+                const Lookup &a = *h.a[k];
+                h.rc[k] = a.rc != 0 ? a.rc : (a.found.empty() ? EAI_NONAME : 0);
+                if (h.rc[k] == 0)
                 {
-                    found.push_back(f.addr);
-                    lens.push_back(f.len);
+                    takeAddresses(s, i, a.found);
+                    h.hadAddr = true;
                 }
-                if (!s->hostList)
-                {
-                    interleave(found, lens);
-                }
-                s->addrs.insert(s->addrs.begin() + at, found.begin(), found.end());
-                s->addrLens.insert(s->addrLens.begin() + at, lens.begin(), lens.end());
-                s->addrHost.insert(s->addrHost.begin() + at, found.size(), i);
-                s->hadAddr = true;
+                h.a[k].reset();
+                h.state[k] = 3;
             }
-            s->hostAs[i].reset();
-            s->hostDone[i] = 1;
+            bool ended = h.state[0] == 3 && (!h.split || (h.state[1] == 3 && (h.state[2] == 0 ? !hiddenBoth(h) :
+                                                                              h.state[2] == 3)));
+            if (!ended)
+            {
+                pending = true;
+                continue;
+            }
+            h.done = true;
+            if (!h.hadAddr)
+            {
+                // The error: part 2's, if it was asked; else the first
+                // family's that is not "no such family" nor the lookups'
+                // limit; else IPv4's.
+                h.err = h.rc[0];
+                if (h.split)
+                {
+                    h.err = h.rc[1];
+                    if (h.state[2] == 3)
+                    {
+                        h.err = h.rc[2];
+                    }
+                    else if (!definite(h.rc[1]) && definite(h.rc[0]))
+                    {
+                        h.err = h.rc[0];
+                    }
+                }
+            }
         }
         s->lookingUp = pending;
         if (!need || s->nextAddr < s->addrs.size())
@@ -6085,7 +6536,11 @@ static RexxArrayObject connectLookups(RexxMethodContext *context, Sock *s, bool 
         {
             break;
         }
-        if (pass == 1)
+        if (pass == 1 && hasWait)
+        {
+            continue;                  // a resolution delay may have ended: another look
+        }
+        if (pass >= 1)
         {
             if (hasDeadline && Clock::now() >= deadline)
             {
@@ -6103,11 +6558,11 @@ static RexxArrayObject connectLookups(RexxMethodContext *context, Sock *s, bool 
     // entry has an address: it comes after every connection error
     // (connectRank), and of the lookups the first entry's.
     int rc = EAI_NONAME;
-    for (size_t i = 0; i < s->hostRcs.size(); i++)
+    for (size_t i = 0; i < s->hosts.size(); i++)
     {
-        if (s->hostRcs[i] != 0)
+        if (s->hosts[i].err != 0)
         {
-            rc = s->hostRcs[i];
+            rc = s->hosts[i].err;
             break;
         }
     }
@@ -6405,19 +6860,15 @@ RexxMethod7(RexxArrayObject, socket_connect, CSTRING, host, CSTRING, port, doubl
             }
             if (end > at)
             {
-                s->hostQs.push_back(addressQuestion(all.substr(at, end - at).c_str(), port, SOCK_STREAM,
-                                                    IPPROTO_TCP, AI_ADDRCONFIG, true));
+                s->hosts.push_back(hostLookup(all.substr(at, end - at).c_str(), port));
             }
             at = end + 1;
         }
     }
     else
     {
-        s->hostQs.push_back(addressQuestion(host, port, SOCK_STREAM, IPPROTO_TCP, AI_ADDRCONFIG, true));
+        s->hosts.push_back(hostLookup(host, port));
     }
-    s->hostAs.resize(s->hostQs.size());
-    s->hostDone.assign(s->hostQs.size(), 0);
-    s->hostRcs.assign(s->hostQs.size(), 0);
     s->lookingUp = true;
     setCself(context, s);
     return connectStep(context, s, timeout);
@@ -6827,6 +7278,184 @@ RexxMethod2(RexxArrayObject, socket_linger_wait, CSELF, cself, double, timeout)
             return errorResult(context, err);
         }
     }
+}
+
+/*----------------------------------------------------------------------------*/
+/* TCP's urgent data (P5)                                                     */
+/*                                                                            */
+/* One byte sent with MSG_OOB, which the peer reads apart from the stream     */
+/* (readUrgent), or in it at its place (urgentInline: SO_OOBINLINE).          */
+/* RFC 9293, 3.8.5: new applications should not use it; it is here for the   */
+/* protocols that do (Telnet, FTP's ABOR). Not with TLS: the byte would go    */
+/* past it.                                                                   */
+/*----------------------------------------------------------------------------*/
+
+static RexxArrayObject notWithTls(RexxMethodContext *context)
+{
+    return errorArray(context, "urgent data would go past TLS", "EOPNOTSUPP",
+#ifdef _WIN32
+                      WSAEOPNOTSUPP,
+#else
+                      EOPNOTSUPP,
+#endif
+                      "", "TLS");
+}
+
+static bool hasTls(Sock *s)
+{
+    return s->ssl != nullptr || TLS_BY_SCHANNEL(s);
+}
+
+// nSendUrgent(byte, timeout): "OK"; "AGAIN" and the seconds left; "TIMEOUT";
+// or an error.
+RexxMethod3(RexxArrayObject, socket_send_urgent, CSELF, cself, RexxStringObject, data, double, timeout)
+{
+    Sock *s = (Sock *)cself;
+    if (s == nullptr || s->fd == BAD_SOCKET)
+    {
+        return closedResult(context);
+    }
+    if (hasTls(s))
+    {
+        return notWithTls(context);
+    }
+    const char *b = context->StringData(data);
+    bool hasDeadline = timeout >= 0;
+    Clock::time_point deadline = deadlineFrom(hasDeadline ? timeout : 0);
+    for (;;)
+    {
+        long n = (long)send(s->fd, b, 1, MSG_OOB | SEND_FLAGS);
+        if (n == 1)
+        {
+            return statusResult(context, "OK");
+        }
+        int e = lastError();
+        if (!wouldBlock(e) && !interrupted(e))
+        {
+            return errorResult(context, e);
+        }
+        if (interrupted(e))
+        {
+            continue;
+        }
+        // the send buffer is full: wait until it takes more, a slice at most
+        int ms = msLeft(hasDeadline, deadline);
+        if (ms == 0)
+        {
+            return statusResult(context, "TIMEOUT");
+        }
+        if (ms < 0 || ms > SLICE_MS)
+        {
+            ms = SLICE_MS;
+        }
+        struct pollfd p;
+        p.fd = s->fd;
+        p.events = POLLOUT;
+        p.revents = 0;
+        int rc = pollsock(&p, 1, ms);
+        if (rc == 0)
+        {
+            if (hasDeadline && Clock::now() >= deadline)
+            {
+                return statusResult(context, "TIMEOUT");
+            }
+            return statusResult(context, "AGAIN", context->DoubleToObject(secondsLeft(hasDeadline, deadline)));
+        }
+    }
+}
+
+// nReadUrgent: "OK" and the urgent byte; "NONE" when none waits (or it is
+// read in the stream, with urgentInline); or an error. Never waits.
+RexxMethod1(RexxArrayObject, socket_read_urgent, CSELF, cself)
+{
+    Sock *s = (Sock *)cself;
+    if (s == nullptr || s->fd == BAD_SOCKET)
+    {
+        return closedResult(context);
+    }
+    if (hasTls(s))
+    {
+        return notWithTls(context);
+    }
+    char b = 0;
+    long n = (long)recv(s->fd, &b, 1, MSG_OOB);
+    if (n == 1)
+    {
+        return statusResult(context, "OK", context->String(&b, 1));
+    }
+    if (n == 0)
+    {
+        return statusResult(context, "NONE");
+    }
+    int e = lastError();
+#ifdef _WIN32
+    if (e == WSAEINVAL || e == WSAEWOULDBLOCK)
+#else
+    if (e == EINVAL || e == EAGAIN || e == EWOULDBLOCK)
+#endif
+    {
+        // none waits; or it is announced and not here yet; or it comes in the stream
+        return statusResult(context, "NONE");
+    }
+    return errorResult(context, e);
+}
+
+// nAtMark: "OK" and 1 when the system's next byte to read is at the urgent
+// mark (SIOCATMARK), else 0; or an error. On Windows, SIOCATMARK says
+// whether urgent data waits to be read: 1 when it does.
+RexxMethod1(RexxArrayObject, socket_at_mark, CSELF, cself)
+{
+    Sock *s = (Sock *)cself;
+    if (s == nullptr || s->fd == BAD_SOCKET)
+    {
+        return closedResult(context);
+    }
+    if (hasTls(s))
+    {
+        return notWithTls(context);
+    }
+#ifdef _WIN32
+    u_long v = 0;
+    if (ioctlsocket(s->fd, SIOCATMARK, &v) != 0)
+    {
+        return errorResult(context, lastError());
+    }
+    bool at = v == 0;                    // Winsock: TRUE, no urgent data waits
+#else
+    int v = 0;
+    if (ioctl(s->fd, SIOCATMARK, &v) != 0)
+    {
+        return errorResult(context, lastError());
+    }
+    bool at = v != 0;
+#endif
+    return statusResult(context, "OK", context->WholeNumber(at ? 1 : 0));
+}
+
+// nUrgentInline(value): value 0 or 1 sets SO_OOBINLINE, -1 only reads it.
+// "OK" and 0 or 1, or an error.
+RexxMethod2(RexxArrayObject, socket_urgent_inline, CSELF, cself, int, value)
+{
+    Sock *s = (Sock *)cself;
+    if (s == nullptr || s->fd == BAD_SOCKET)
+    {
+        return closedResult(context);
+    }
+    if (value >= 0)
+    {
+        int flag = value ? 1 : 0;
+        if (setsockopt(s->fd, SOL_SOCKET, SO_OOBINLINE, (const char *)&flag, sizeof(flag)) != 0)
+        {
+            return errorResult(context, lastError());
+        }
+    }
+    int flag = 0;
+    socklen_type len = sizeof(flag);
+    if (getsockopt(s->fd, SOL_SOCKET, SO_OOBINLINE, (char *)&flag, &len) != 0)
+    {
+        return errorResult(context, lastError());
+    }
+    return statusResult(context, "OK", context->WholeNumber(flag ? 1 : 0));
 }
 
 // nAbort (TCPSocket~abort): the connection is reset; see closeSock.
@@ -10627,6 +11256,259 @@ RexxMethod3(RexxArrayObject, mcast_option, CSELF, cself, CSTRING, name, CSTRING,
 }
 
 /*----------------------------------------------------------------------------*/
+/* Native handles (P13)                                                       */
+/*                                                                            */
+/* handle: the system's socket of an object, as a whole number (a file        */
+/* descriptor; on Windows a SOCKET), for a program that hands it to another   */
+/* library; handles: all of them, for an object that is several sockets (on   */
+/* a name, or a MulticastSocket in two). adopt: an object made of a socket    */
+/* the program got from elsewhere (inetd, systemd's LISTEN_FDS, another       */
+/* library), checked for its kind; detach: the socket, given up by its        */
+/* object without being closed.                                               */
+/*----------------------------------------------------------------------------*/
+
+static std::string handleText(sock_t fd)
+{
+    return std::to_string((unsigned long long)fd);
+}
+
+// A handle as a program gives it: a whole number that a socket can be.
+static bool parseHandle(const char *text, sock_t &fd)
+{
+    if (text == nullptr || *text == '\0')
+    {
+        return false;
+    }
+    for (const char *c = text; *c != '\0'; c++)
+    {
+        if (*c < '0' || *c > '9')
+        {
+            return false;
+        }
+    }
+    errno = 0;
+    unsigned long long v = strtoull(text, nullptr, 10);
+    if (errno != 0)
+    {
+        return false;
+    }
+    fd = (sock_t)v;
+#ifdef _WIN32
+    return fd != BAD_SOCKET && (unsigned long long)fd == v;
+#else
+    return v <= (unsigned long long)INT_MAX;
+#endif
+}
+
+// What a socket is: its family, type, whether it listens, whether it is
+// connected. 0, or the system's error (not a socket, no such handle).
+struct HandleKind
+{
+    int family = 0;
+    int type = 0;
+    bool listening = false;
+    bool connected = false;
+    std::string peer;                  // a Unix domain socket's path: the peer's, or its own (listening)
+};
+
+static int handleKind(sock_t fd, HandleKind &k)
+{
+    int type = 0;
+    socklen_type len = sizeof(type);
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, (char *)&type, &len) != 0)
+    {
+        return lastError();
+    }
+    k.type = type;
+    struct sockaddr_storage me;
+    memset(&me, 0, sizeof(me));
+    socklen_type meLen = sizeof(me);
+    if (getsockname(fd, (struct sockaddr *)&me, &meLen) != 0)
+    {
+        return lastError();
+    }
+    k.family = me.ss_family;
+    int on = 0;
+    len = sizeof(on);
+    if (type == SOCK_STREAM && getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, (char *)&on, &len) == 0)
+    {
+        k.listening = on != 0;
+    }
+#ifdef __APPLE__
+    // macOS answers SO_ACCEPTCONN with 0 for a socket that listens
+    // (measured, CI, 10/12/2026); the kernel's own view of the socket says.
+    if (type == SOCK_STREAM && !k.listening)
+    {
+        struct socket_fdinfo info;
+        if (proc_pidfdinfo(getpid(), (int)fd, PROC_PIDFDSOCKETINFO, &info, sizeof(info)) == (int)sizeof(info))
+        {
+            k.listening = (info.psi.soi_options & SO_ACCEPTCONN) != 0;
+        }
+    }
+#endif
+    struct sockaddr_storage peer;
+    memset(&peer, 0, sizeof(peer));
+    socklen_type peerLen = sizeof(peer);
+    k.connected = !k.listening && getpeername(fd, (struct sockaddr *)&peer, &peerLen) == 0;
+    if (k.family == AF_UNIX)
+    {
+        int port = 0;
+        addressText(k.listening ? (const struct sockaddr *)&me : (const struct sockaddr *)&peer, k.peer, port);
+    }
+    return 0;
+}
+
+// What a socket is, in words: "an IPv4 stream socket that listens".
+static std::string handleWords(const HandleKind &k)
+{
+    std::string family = k.family == AF_INET ? "IPv4" : k.family == AF_INET6 ? "IPv6" :
+                         k.family == AF_UNIX ? "Unix domain" : "family " + std::to_string(k.family);
+    std::string type = k.type == SOCK_STREAM ? "stream" : k.type == SOCK_DGRAM ? "datagram" :
+                       k.type == SOCK_RAW ? "raw" : "type " + std::to_string(k.type);
+    std::string what = (family == "IPv4" ? "an " : "a ") + family + " " + type + " socket";
+    if (k.type == SOCK_STREAM)
+    {
+        what += k.listening ? " that listens" : k.connected ? " that is connected" : " neither connected nor listening";
+    }
+    return what;
+}
+
+// nAdoptHandle(handle, kind): "OK", a pointer for the class's init, and a
+// Unix domain socket's path ("" for others); "WRONG" and what the socket is;
+// or an error (not a socket). kind: "TCP" (a connected TCP socket), "UNIX"
+// (a connected Unix domain stream socket), "TCPSERVER", "UNIXSERVER" (one
+// that listens), "UDP".
+RexxMethod2(RexxArrayObject, sock_adopt_handle, CSTRING, handle, CSTRING, kind)
+{
+    sock_t fd;
+    if (!parseHandle(handle, fd))
+    {
+        return statusResult(context, "WRONG", context->String("not a handle"));
+    }
+    HandleKind k;
+    int err = handleKind(fd, k);
+    if (err != 0)
+    {
+        // not "socket is closed", errInfo's text for these
+        RexxArrayObject r = errorResult(context, err);
+#ifdef _WIN32
+        bool none = err == WSAENOTSOCK;
+#else
+        bool none = err == EBADF || err == ENOTSOCK;
+#endif
+        if (none)
+        {
+            const char *text = "not a socket";
+            context->ArrayPut(r, context->String(text), 2);
+        }
+        return r;
+    }
+    std::string want = kind;
+    bool inet = k.family == AF_INET || k.family == AF_INET6;
+    bool ok = want == "TCP" ? inet && k.type == SOCK_STREAM && k.connected :
+              want == "UNIX" ? k.family == AF_UNIX && k.type == SOCK_STREAM && k.connected :
+              want == "TCPSERVER" ? inet && k.type == SOCK_STREAM && k.listening :
+              want == "UNIXSERVER" ? k.family == AF_UNIX && k.type == SOCK_STREAM && k.listening :
+              want == "UDP" ? inet && k.type == SOCK_DGRAM : false;
+    if (!ok)
+    {
+        std::string what = handleWords(k);
+        return statusResult(context, "WRONG", context->String(what.c_str(), what.size()));
+    }
+    prepareSocket(fd);
+    setBlocking(fd, false);
+    Sock *s = new Sock(fd);
+    if (want == "UDP")
+    {
+        datagramBuffers(fd);           // as every UDP socket of ours: only made larger
+        connReset(fd, k.connected);
+        s->connected = k.connected;
+    }
+    RexxArrayObject r = statusResult(context, "OK", context->NewPointer(s));
+    context->ArrayAppendString(r, k.peer.c_str(), k.peer.size());
+    return r;
+}
+
+// nHandles: the handles of a TCPSocket, a TCPServerSocket, a UDPSocket (and
+// their subclasses), the first one the object's own (fd); none once it is
+// closed.
+RexxMethod1(RexxArrayObject, sock_handles, CSELF, cself)
+{
+    Sock *s = (Sock *)cself;
+    RexxArrayObject r = context->NewArray(1);
+    if (s == nullptr)
+    {
+        return r;
+    }
+    std::lock_guard<std::mutex> guard(s->mu);
+    if (s->fd == BAD_SOCKET)
+    {
+        return r;
+    }
+    std::vector<sock_t> all(1, s->fd);
+    for (sock_t l : s->listeners)
+    {
+        if (l != BAD_SOCKET)
+        {
+            all.push_back(l);
+        }
+    }
+    if (s->helper != BAD_SOCKET)
+    {
+        all.push_back(s->helper);
+    }
+    for (sock_t fd : all)
+    {
+        std::string t = handleText(fd);
+        context->ArrayAppendString(r, t.c_str(), t.size());
+    }
+    return r;
+}
+
+// "the socket is <n> sockets of the system": detach gives one, or none.
+static RexxArrayObject severalSockets(RexxMethodContext *context, size_t n)
+{
+    return errorArray(context, "it is " + std::to_string(n) + " sockets of the system: see handles", "EINVAL",
+#ifdef _WIN32
+                      WSAEINVAL,
+#else
+                      EINVAL,
+#endif
+                      "", "SOCKET");
+}
+
+// nDetach: "OK" and the handle, which the object gives up without closing
+// it (TLS's state is dropped, nothing is sent); or an error.
+RexxMethod1(RexxArrayObject, sock_detach, CSELF, cself)
+{
+    Sock *s = (Sock *)cself;
+    if (s == nullptr)
+    {
+        return closedResult(context);
+    }
+    std::lock_guard<std::mutex> guard(s->mu);
+    if (s->fd == BAD_SOCKET)
+    {
+        return closedResult(context);
+    }
+    size_t n = 1 + (s->helper != BAD_SOCKET ? 1 : 0);
+    for (sock_t l : s->listeners)
+    {
+        n += l != BAD_SOCKET ? 1 : 0;
+    }
+    if (n > 1)
+    {
+        return severalSockets(context, n);
+    }
+    sock_t fd = s->fd;
+    s->fd = BAD_SOCKET;
+    s->closing = true;
+    s->unixPath.clear();               // a UnixServerSocket's file stays
+    std::string t = handleText(fd);
+    return statusResult(context, "OK", context->String(t.c_str(), t.size()));
+}
+
+/*----------------------------------------------------------------------------*/
 /* DTLS: TLS over UDP                                                         */
 /*                                                                            */
 /* OpenSSL does DTLS 1.2, as it does TLS, and trust is decided as for TLS.    */
@@ -12097,9 +12979,74 @@ static RexxArrayObject clientStep(RexxMethodContext *context, DtlsHandle *h, dou
 // "TIMEOUT"; "SOCKET", text,
 // name, number (no socket to the host: resolving, creating); or "ERROR",
 // text, name, number (the handshake, the client's own certificate).
-RexxMethod5(RexxArrayObject, dtls_connect, CSTRING, host, CSTRING, port, RexxArrayObject, settings,
-            double, timeout, double, lookupLeft)
+// An adopted UDP socket for DTLS (P13): connected for a client, not for a
+// server. NULLOBJECT and fd, or what to answer ("WRONG", or an error).
+static RexxArrayObject adoptDatagram(RexxMethodContext *context, const char *handle, bool client, sock_t &fd)
 {
+    fd = BAD_SOCKET;
+    sock_t h;
+    if (!parseHandle(handle, h))
+    {
+        return statusResult(context, "WRONG", context->String("not a handle"));
+    }
+    HandleKind k;
+    int err = handleKind(h, k);
+    if (err != 0)
+    {
+        RexxArrayObject r = errorResult(context, err);
+        context->ArrayPut(r, context->String("SOCKET"), 1);
+        context->ArrayPut(r, context->String("not a socket"), 2);
+        return r;
+    }
+    if (!(k.family == AF_INET || k.family == AF_INET6) || k.type != SOCK_DGRAM || k.connected != client)
+    {
+        std::string what = handleWords(k) + (k.type == SOCK_DGRAM ? (k.connected ? " that is connected" :
+                                                                    " that is not connected") : "");
+        return statusResult(context, "WRONG", context->String(what.c_str(), what.size()));
+    }
+    prepareSocket(h);
+    fd = h;
+    return NULLOBJECT;
+}
+
+// Whether a socket is bound to every address of its family (in6addr_any,
+// INADDR_ANY).
+static bool boundToEvery(sock_t fd)
+{
+    struct sockaddr_storage me;
+    memset(&me, 0, sizeof(me));
+    socklen_type len = sizeof(me);
+    if (getsockname(fd, (struct sockaddr *)&me, &len) != 0)
+    {
+        return false;
+    }
+    if (me.ss_family == AF_INET6)
+    {
+        return IN6_IS_ADDR_UNSPECIFIED(&((struct sockaddr_in6 *)&me)->sin6_addr);
+    }
+    return me.ss_family == AF_INET && ((struct sockaddr_in *)&me)->sin_addr.s_addr == htonl(INADDR_ANY);
+}
+
+// handle (P13): "" or an adopted socket's (UDP, connected): no lookup and
+// no socket of its own; host is then only the name the certificate must
+// have. "WRONG" and what the socket is, if it is not one.
+RexxMethod6(RexxArrayObject, dtls_connect, CSTRING, host, CSTRING, port, RexxArrayObject, settings,
+            double, timeout, double, lookupLeft, CSTRING, handle)
+{
+    sock_t adopted = BAD_SOCKET;
+    if (handle[0] != '\0')
+    {
+        RexxArrayObject bad = adoptDatagram(context, handle, true, adopted);
+        if (bad != NULLOBJECT)
+        {
+            return bad;
+        }
+    }
+    struct AdoptedGuard                  // closed if the connection is not made
+    {
+        sock_t &fd;
+        ~AdoptedGuard() { if (fd != BAD_SOCKET) { closesock(fd); } }
+    } adoptedGuard{adopted};
     TlsSettings t = tlsSettings(context, settings);
     const char *minVersion = t.minVersion.c_str();
 #ifdef _WIN32
@@ -12148,7 +13095,11 @@ RexxMethod5(RexxArrayObject, dtls_connect, CSTRING, host, CSTRING, port, RexxArr
     Clock::time_point lookupDeadline = hasDeadline ? deadline : deadlineFrom(lookupLeft >= 0 ? lookupLeft : 0);
     Question question = addressQuestion(host, port, SOCK_DGRAM, IPPROTO_UDP, 0);
     std::shared_ptr<Lookup> list;
-    int looked = lookupStep(question, true, hasLookupDeadline, lookupDeadline, list);
+    int looked = 1;
+    if (adopted == BAD_SOCKET)
+    {
+        looked = lookupStep(question, true, hasLookupDeadline, lookupDeadline, list);
+    }
     if (looked == 0)
     {
         return statusResult(context, "TIMEOUT");
@@ -12173,6 +13124,29 @@ RexxMethod5(RexxArrayObject, dtls_connect, CSTRING, host, CSTRING, port, RexxArr
         SSL_CTX *&c;
         ~ClientCtxGuard() { if (c != nullptr) { SSL_CTX_free(c); } }
     } clientCtxGuard{clientCtx};
+    struct sockaddr_storage peer;
+    memset(&peer, 0, sizeof(peer));
+    socklen_type peerLen = sizeof(peer);
+    sock_t fd = adopted;
+    std::string hostName = host;
+    if (adopted != BAD_SOCKET)
+    {
+        if (getpeername(fd, (struct sockaddr *)&peer, &peerLen) != 0)
+        {
+            int err = lastError();     // the guard closes it
+            RexxArrayObject r = errorResult(context, err);
+            context->ArrayPut(r, context->String("SOCKET"), 1);
+            return r;
+        }
+        if (hostName.empty())
+        {
+            // adopted without a host: the certificate must have the peer's address
+            int peerPort = 0;
+            addressText((const struct sockaddr *)&peer, hostName, peerPort);
+        }
+    }
+    else
+    {
     if (list->rc != 0 || list->found.empty())
     {
         RexxArrayObject r = gaiErrorResult(context, list->rc != 0 ? list->rc : EAI_NONAME);
@@ -12193,7 +13167,7 @@ RexxMethod5(RexxArrayObject, dtls_connect, CSTRING, host, CSTRING, port, RexxArr
     {
         pick = &list->found[0];
     }
-    sock_t fd = socket(pick->family, SOCK_DGRAM, IPPROTO_UDP);
+    fd = socket(pick->family, SOCK_DGRAM, IPPROTO_UDP);
     int err = fd == BAD_SOCKET ? lastError() : 0;
     if (fd != BAD_SOCKET)
     {
@@ -12205,15 +13179,14 @@ RexxMethod5(RexxArrayObject, dtls_connect, CSTRING, host, CSTRING, port, RexxArr
             fd = BAD_SOCKET;
         }
     }
-    struct sockaddr_storage peer;
-    memset(&peer, 0, sizeof(peer));
-    socklen_type peerLen = pick->len;
+    peerLen = pick->len;
     memcpy(&peer, &pick->addr, pick->len);
     if (fd == BAD_SOCKET)
     {
         RexxArrayObject r = errorResult(context, err);
         context->ArrayPut(r, context->String("SOCKET"), 1);
         return r;
+    }
     }
     datagramBuffers(fd);
     connReset(fd, true);
@@ -12223,6 +13196,7 @@ RexxMethod5(RexxArrayObject, dtls_connect, CSTRING, host, CSTRING, port, RexxArr
     h->ep = std::make_shared<DtlsEndpoint>();
     DtlsEndpoint *ep = h->ep.get();
     ep->fd = fd;
+    adopted = BAD_SOCKET;                // the endpoint's from now on
 #ifdef _WIN32
     if (bySchannel)
     {
@@ -12230,7 +13204,7 @@ RexxMethod5(RexxArrayObject, dtls_connect, CSTRING, host, CSTRING, port, RexxArr
         c->ep = ep;
         memcpy(&c->peer, &peer, sizeof(peer));
         c->peerLen = peerLen;
-        c->host = host;
+        c->host = hostName;
         c->accepted = true;              // it belongs to its DTLSSocket
         std::string why;
         SECURITY_STATUS st = schDtlsClient(c, context, t, why);
@@ -12258,7 +13232,7 @@ RexxMethod5(RexxArrayObject, dtls_connect, CSTRING, host, CSTRING, port, RexxArr
     clientCtx = nullptr;                 // the endpoint's from now on
     SSL_CTX_set_options(ep->ctx, SSL_OP_NO_RENEGOTIATION);
     DtlsConn *c = newConn(ep, peer, peerLen);
-    c->host = host;
+    c->host = hostName;
     c->accepted = true;                  // it belongs to its DTLSSocket
     setPeerName(c->ssl, c->host);
     SSL_set_connect_state(c->ssl);
@@ -12288,9 +13262,25 @@ RexxMethod2(RexxArrayObject, dtls_more, CSELF, cself, double, timeout)
 // nListen(port, address, settings): a DTLS server on a UDP port. settings:
 // TLSOptions~settings. "OK"; "SOCKET", text, name, number; or "ERROR", text
 // (the certificate).
-RexxMethod4(RexxArrayObject, dtls_listen, CSTRING, port, CSTRING, address, RexxArrayObject, settings,
-            double, left)
+// handle (P13): "" or an adopted socket's (UDP): no lookup and no socket
+// of its own. "WRONG" and what the socket is, if it is not one.
+RexxMethod5(RexxArrayObject, dtls_listen, CSTRING, port, CSTRING, address, RexxArrayObject, settings,
+            double, left, CSTRING, handle)
 {
+    sock_t adopted = BAD_SOCKET;
+    if (handle[0] != '\0')
+    {
+        RexxArrayObject bad = adoptDatagram(context, handle, false, adopted);
+        if (bad != NULLOBJECT)
+        {
+            return bad;
+        }
+    }
+    struct AdoptedGuard                  // closed if the server is not made
+    {
+        sock_t &fd;
+        ~AdoptedGuard() { if (fd != BAD_SOCKET) { closesock(fd); } }
+    } adoptedGuard{adopted};
     TlsSettings t = tlsSettings(context, settings);
     const char *minVersion = t.minVersion.c_str();
     if (!opensslHere())
@@ -12339,13 +13329,22 @@ RexxMethod4(RexxArrayObject, dtls_listen, CSTRING, port, CSTRING, address, RexxA
     // "UDPSocket on a name"); the cookie exchange is made on all of them,
     // and each connection uses the socket its client came to.
     std::vector<sock_t> fds(1, BAD_SOCKET);
+    int err = 0;
+    if (adopted != BAD_SOCKET)
+    {
+        fds[0] = adopted;
+        adopted = BAD_SOCKET;            // the server's from now on
+    }
+    else
+    {
 #ifdef MCAST_SPLIT
-    int err = address[0] != '\0' ? bindOnEvery(looked->found, atoi(port), -1, false, fds)
-                                 : openDatagramPair(port, fds);
+    err = address[0] != '\0' ? bindOnEvery(looked->found, atoi(port), -1, false, fds)
+                             : openDatagramPair(port, fds);
 #else
-    int err = address[0] != '\0' ? bindOnEvery(looked->found, atoi(port), -1, false, fds)
-                                 : openDatagram(port, false, false, fds[0]);
+    err = address[0] != '\0' ? bindOnEvery(looked->found, atoi(port), -1, false, fds)
+                             : openDatagram(port, false, false, fds[0]);
 #endif
+    }
     if (err != 0)
     {
         SSL_CTX_free(ctx);
@@ -12353,19 +13352,22 @@ RexxMethod4(RexxArrayObject, dtls_listen, CSTRING, port, CSTRING, address, RexxA
         context->ArrayPut(r, context->String("SOCKET"), 1);
         return r;
     }
+    // on every address (P26); an adopted socket, if it is bound to every
+    // address of its family
+    bool every = handle[0] != '\0' ? boundToEvery(fds[0]) : address[0] == '\0';
     for (sock_t fd : fds)
     {
         datagramBuffers(fd);
         connReset(fd, false);
         setBlocking(fd, false);
-        if (address[0] == '\0')
+        if (every)
         {
-            wantDestination(fd);             // on every address (P26)
+            wantDestination(fd);
         }
     }
     DtlsHandle *h = new DtlsHandle();
     h->ep = std::make_shared<DtlsEndpoint>();
-    h->ep->wantDest = address[0] == '\0';
+    h->ep->wantDest = every;
     h->ep->fd = fds[0];
     h->ep->more.assign(fds.begin() + 1, fds.end());
     h->ep->server = true;
@@ -12937,6 +13939,30 @@ RexxMethod1(RexxObjectPtr, dtls_close, CSELF, cself)
     return NULLOBJECT;
 }
 
+// nHandles (P13): the endpoint's sockets, fd first; none once closed. An
+// accepted DTLSSocket's are its server's.
+RexxMethod1(RexxArrayObject, dtls_handles, CSELF, cself)
+{
+    RexxArrayObject r = context->NewArray(1);
+    DtlsHandle *h = handleOf(cself);
+    if (h == nullptr)
+    {
+        return r;
+    }
+    DtlsEndpoint *ep = h->ep.get();
+    std::lock_guard<std::mutex> guard(ep->mu);
+    if (ep->closing || (h->conn != nullptr && h->conn->state == DtlsConn::CLOSED))
+    {
+        return r;
+    }
+    for (sock_t fd : epSockets(ep))
+    {
+        std::string t = handleText(fd);
+        context->ArrayAppendString(r, t.c_str(), t.size());
+    }
+    return r;
+}
+
 // uninit
 RexxMethod1(RexxObjectPtr, dtls_free, CSELF, cself)
 {
@@ -13006,6 +14032,69 @@ static bool keepsNext(Sock *s, sock_t fd)
 }
 #endif
 
+#if defined(__APPLE__) || defined(OOSOCKETS_SELECT_URGENT)
+// poll, by select: macOS's poll does not report TCP's urgent data, POLLPRI
+// or POLLRDBAND (measured, CI, 10/12/2026), select's exceptfds do
+// (OOSOCKETS_SELECT_URGENT: to compile it elsewhere, for a check). POLLPRI
+// asked: in exceptfds; POLLIN: readfds; POLLOUT: writefds. A socket past
+// FD_SETSIZE is left to poll.
+static int pollBySelect(std::vector<struct pollfd> &p, int ms)
+{
+    fd_set r, w, x;
+    FD_ZERO(&r);
+    FD_ZERO(&w);
+    FD_ZERO(&x);
+    int top = -1;
+    for (struct pollfd &one : p)
+    {
+        one.revents = 0;
+        if (one.fd < 0 || one.fd >= FD_SETSIZE)
+        {
+            return poll(p.data(), (nfds_t)p.size(), ms);
+        }
+        if (one.events & POLLIN)
+        {
+            FD_SET(one.fd, &r);
+        }
+        if (one.events & POLLOUT)
+        {
+            FD_SET(one.fd, &w);
+        }
+        if (one.events & (POLLPRI | POLLRDBAND))
+        {
+            FD_SET(one.fd, &x);
+        }
+        top = one.fd > top ? one.fd : top;
+    }
+    struct timeval tv;
+    tv.tv_sec = ms / 1000;
+    tv.tv_usec = (ms % 1000) * 1000;
+    int rc = select(top + 1, &r, &w, &x, ms < 0 ? nullptr : &tv);
+    if (rc <= 0)
+    {
+        return rc;
+    }
+    int n = 0;
+    for (struct pollfd &one : p)
+    {
+        if (FD_ISSET(one.fd, &r))
+        {
+            one.revents |= POLLIN;
+        }
+        if (FD_ISSET(one.fd, &w))
+        {
+            one.revents |= POLLOUT;
+        }
+        if (FD_ISSET(one.fd, &x))
+        {
+            one.revents |= POLLPRI;
+        }
+        n += one.revents != 0 ? 1 : 0;
+    }
+    return n;
+}
+#endif
+
 RexxMethod4(RexxArrayObject, sockets_poll, RexxArrayObject, objects, CSTRING, kinds, CSTRING, mode, double, timeout)
 {
     size_t count = context->ArrayItems(objects);
@@ -13016,7 +14105,14 @@ RexxMethod4(RexxArrayObject, sockets_poll, RexxArrayObject, objects, CSTRING, ki
     bool hasDeadline = timeout >= 0;
     Clock::time_point deadline = deadlineFrom(hasDeadline ? timeout : 0);
     bool writing = mode[0] == 'W';
-    short events = writing ? POLLOUT : POLLIN;
+    // "U" (P5): a TCPSocket has urgent data to read. Windows' WSAPoll takes
+    // POLLRDBAND for it, and refuses POLLPRI.
+    bool urgent = mode[0] == 'U';
+#ifdef _WIN32
+    short events = writing ? POLLOUT : urgent ? POLLRDBAND : POLLIN;
+#else
+    short events = writing ? POLLOUT : urgent ? (short)(POLLPRI | POLLRDBAND) : POLLIN;
+#endif
 
     struct Item
     {
@@ -13061,6 +14157,10 @@ RexxMethod4(RexxArrayObject, sockets_poll, RexxArrayObject, objects, CSTRING, ki
         if (ep->closing || ep->fd == BAD_SOCKET)
         {
             return true;
+        }
+        if (urgent)
+        {
+            return false;                        // DTLS has no urgent data
         }
         if (it.h->conn != nullptr)
         {
@@ -13190,6 +14290,13 @@ RexxMethod4(RexxArrayObject, sockets_poll, RexxArrayObject, objects, CSTRING, ki
     }
     else
     {
+#if defined(__APPLE__) || defined(OOSOCKETS_SELECT_URGENT)
+        if (urgent)
+        {
+            rc = pollBySelect(p, ms);  // macOS's poll does not report urgent data
+        }
+        else
+#endif
         rc = pollsock(p.data(), (unsigned)p.size(), ms);
         e = rc < 0 ? lastError() : 0;
     }
@@ -13716,6 +14823,14 @@ static RexxMethodEntry oosockets_methods[] =
     REXX_METHOD(unix_drop,       unix_drop),
     REXX_METHOD(unix_listen,     unix_listen),
     REXX_METHOD(server_adopt,    server_adopt),
+    REXX_METHOD(sock_adopt_handle, sock_adopt_handle),
+    REXX_METHOD(sock_handles,    sock_handles),
+    REXX_METHOD(sock_detach,     sock_detach),
+    REXX_METHOD(socket_send_urgent, socket_send_urgent),
+    REXX_METHOD(socket_read_urgent, socket_read_urgent),
+    REXX_METHOD(socket_at_mark,  socket_at_mark),
+    REXX_METHOD(socket_urgent_inline, socket_urgent_inline),
+    REXX_METHOD(dtls_handles,    dtls_handles),
     REXX_METHOD(socket_recv,     socket_recv),
     REXX_METHOD(socket_peek,     socket_peek),
     REXX_METHOD(socket_send,     socket_send),

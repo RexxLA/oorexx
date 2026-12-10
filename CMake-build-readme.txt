@@ -181,3 +181,18 @@ ooRexx on multiple platforms (Windows, Linux, macOS etc) using CMake.
 
      cmake --build . --target rexx_node
      bin-node/rexx program.rex
+
+   The browser runtime, for web pages, is a target of its own too, in the
+   bin-web subdirectory: rexx.js, rexx.wasm and rexx.data made to run in a
+   Web Worker, with interactive standard input, and the page's API,
+   ooRexx.js (with ooRexx-worker.js, see platform/browser/ooRexx.js):
+
+     cmake --build . --target rexx_web
+
+   The test suite's API groups (API/classic, API/oo) need the native
+   libraries of testbinaries/, which there is no dlopen to load: the test
+   builds link them into the executable, for testing only (never
+   installed), in the bin-node-test and bin-web-test subdirectories:
+
+     cmake --build . --target rexx_node_test rexx_web_test
+     cd /ooRexx/test/location && /build/location/bin-node-test/rexx testOORexx.rex -R ooRexx/API
