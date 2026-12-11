@@ -38,9 +38,8 @@ class WindowsFileNames : public HostFileNames
     // PATH lists are ;-separated (C: has a colon)
     const char *listSeparator() override { return ";"; }
     size_t rootLength(const char *name) override;
+    const char *pathStart(const char *name) override;
     const char *pathEnd(const char *name) override;
-    // USERPROFILE (HOME only in some shells)
-    const char *home() override { return getenv("USERPROFILE"); }
     void fromHost(FileNameBuffer &name) override;
     void forPlatform(FileNameBuffer &name) override;
     bool canonicalize(FileNameBuffer &name) override;
@@ -53,12 +52,23 @@ class WindowsFileNames : public HostFileNames
 
 
 /**
- * A drive letter: what FILESPEC('Drive') gives, "C:"; a name that has one is
- * not searched for (C:file is relative to that drive's directory).
+ * A drive letter, "C:": a name that has one is not searched for (C:file is
+ * relative to that drive's directory).
  */
 size_t WindowsFileNames::rootLength(const char *name)
 {
     return (isalpha((unsigned char)name[0]) && name[1] == ':') ? 2 : 0;
+}
+
+
+/**
+ * After the first colon, as on Windows: FILESPEC's drive is everything up to
+ * it (C:, \\?\C:, NUL:).
+ */
+const char *WindowsFileNames::pathStart(const char *name)
+{
+    const char *colon = strchr(name, ':');
+    return colon == NULL ? name : colon + 1;
 }
 
 
@@ -96,14 +106,10 @@ void WindowsFileNames::fromHost(FileNameBuffer &name)
 
 
 /**
- * C:\dir -> C:/dir, and ~ replaced by the home directory.
+ * C:\dir -> C:/dir (~ is not the home directory, as on Windows).
  */
 void WindowsFileNames::forPlatform(FileNameBuffer &name)
 {
-    if (name.startsWith('~'))
-    {
-        SysFileSystem::resolveTilde(name);
-    }
     setDelimiters(name, '/');
 }
 
@@ -233,7 +239,7 @@ static void deviceName(FileNameBuffer &name)
  * with forward slashes, as the platform's normalizePathName() wants them.
  * A period or a space at the end of a name goes as Windows takes it
  * (trimNames()), but in a name that starts with \\?\.  A device's name is the
- * device (deviceName()).
+ * device (deviceName()).  A name that starts with ~ is relative, as on Windows.
  *
  * @param name   The current working name.
  *
@@ -241,10 +247,6 @@ static void deviceName(FileNameBuffer &name)
  */
 bool WindowsFileNames::canonicalize(FileNameBuffer &name)
 {
-    if (name.startsWith('~') && !SysFileSystem::resolveTilde(name))
-    {
-        return false;
-    }
     // \\?\ asks Windows to take the name as it is (with backslashes only)
     bool asItIs = name.startsWith("\\\\?\\");
     setDelimiters(name, '/');
