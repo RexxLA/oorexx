@@ -3394,7 +3394,11 @@ halted:
     self~leaveRead
   end
   select
-    when r[1] == "OK" then return .Datagram~new(r[2], r[3], r[4], r[5])
+    when r[1] == "OK" then do
+      d = .Datagram~new(r[2], r[3], r[4], r[5])
+      if r~items > 5 then d~sender(r[6], r[7], r[8])  -- a UnixDatagramSocket's
+      return d
+    end
     when r[1] == "TIMEOUT" then return .nil
     otherwise self~raiseError(r, "", "")
   end
@@ -3756,6 +3760,29 @@ halted:
     raise syntax 48.3 array(r[2] "(a pair of Unix domain datagram sockets)", r[3], r[4], r[5], r[6])
   return .array~of(self~new(r[2], ""), self~new(r[3], ""))
 
+::method nPeer private unguarded external "LIBRARY oosockets unix_peer"
+
+/** peerProcess, peerUser, peerUserId: as UnixSocket's, of the peer of one
+    end of a pair (or of an end adopted whose system tells it). A socket
+    connected to a path has a peer the systems do not tell (48.3); one not
+    connected has none (88.938). Each datagram's sender: Datagram's. */
+::method peerProcess unguarded
+  return self~peerCredential("P", "peerProcess")
+::method peerUser unguarded
+  return self~peerCredential("U", "peerUser")
+::method peerUserId unguarded
+  return self~peerCredential("I", "peerUserId")
+
+::method peerCredential private unguarded
+  expose peerPath
+  use arg what, name
+  self~checkOpen
+  if peerPath == .nil then
+    raise syntax 88.938 array(name, "a UnixDatagramSocket that is not connected", "Datagram~" || name)
+  r = self~nPeer(what)
+  if r[1] \== "OK" then self~raiseError(r, "")
+  return r[2]
+
 /** adopt(handle) (class method): a UnixDatagramSocket of a Unix domain
     datagram socket that the program got from elsewhere (see
     UDPSocket~adopt). */
@@ -3791,6 +3818,7 @@ halted:
     r = self~nUnixSend(data, unixName(to), unixAbstract(to), r[2])
   end
   if r[1] == "OK" then return
+  if r[1] == "TIMEOUT" then r[3] = data~length   -- for the text (raiseError)
   self~raiseError(r, to)
 halted:
   raise propagate
@@ -3910,8 +3938,15 @@ halted:
   self~checkOpen
   if to \== "" then where = unixWhere(to)
   else where = self~optionWhere
-  if r[1] == "TIMEOUT" then
+  if r[1] == "TIMEOUT" then do
+    -- ENOBUFS to the end: on macOS and the BSDs a full queue, or a datagram
+    -- bigger than the receiver's whole buffer (P16's (e)); they cannot be
+    -- told apart.
+    if r[2] == "ENOBUFS" then
+      raise syntax 48.3 array("timed out: the receiver's queue stayed full, or the datagram of" r[3] -
+        "bytes is bigger than its buffer" where, "ETIMEDOUT", 0, "", "SOCKET")
     raise syntax 48.3 array("timed out" where, "ETIMEDOUT", 0, "", "SOCKET")
+  end
   raise syntax 48.3 array(r[2] where, r[3], r[4], r[5], r[6])
 
 -- "(path)" for messages; a socket without a path names itself.
@@ -5288,8 +5323,9 @@ halted:
 
 /** new(data, address, port [, localAddress]) */
 ::method init
-  expose data address port localAddress
+  expose data address port localAddress sender
   use strict arg data, address, port, localAddress = ""
+  sender = .nil
 
 /** The bytes received. */
 ::attribute data get
@@ -5307,6 +5343,53 @@ halted:
 ::method string
   expose data
   return data
+
+/* ---- who sent it: a UnixDatagramSocket's datagram (P16's (b)) ------------ */
+
+::method nUserName class package unguarded external "LIBRARY oosockets unix_user_name"
+
+-- set by UnixDatagramSocket's receive and peek: the sender's process and
+-- user id as the system told them ("": not told), and 0, or the error code
+-- of a system that tells no datagram's sender
+::method sender package
+  expose sender
+  use arg pid, uid, missing
+  sender = .array~of(pid, uid, missing)
+
+/** peerProcess: the id of the process that sent a datagram a
+    UnixDatagramSocket received, as the system told it with the datagram
+    (Linux, FreeBSD, NetBSD, Solaris, illumos). A system that tells no
+    datagram's sender (macOS, OpenBSD): a SYNTAX condition, 48.3. A datagram
+    of IP, or one a program made: 88.938. */
+::method peerProcess unguarded
+  return self~senderValue("P", "peerProcess")
+
+/** peerUser: the name of its sender's user (where the system has no name
+    for its id: the id). */
+::method peerUser unguarded
+  return self~senderValue("U", "peerUser")
+
+/** peerUserId: the id of its sender's user, a whole number: the real user
+    id on every system (a connection's peer: the effective one). */
+::method peerUserId unguarded
+  return self~senderValue("I", "peerUserId")
+
+::method senderValue private unguarded
+  expose sender
+  use arg what, name
+  if sender == .nil then
+    raise syntax 88.938 array(name, "a Datagram that no UnixDatagramSocket received", "a Datagram a UnixDatagramSocket received")
+  if sender[3] \= 0 then
+    raise syntax 48.3 array("this system does not tell a datagram's sender", "EOPNOTSUPP", sender[3], "", "SOCKET")
+  if what == "P" then value = sender[1]
+  else value = sender[2]
+  if value == "" then do
+    if what == "P" then thing = "process"
+    else thing = "user"
+    raise syntax 48.3 array("the sender's" thing "did not come with this datagram", "EOPNOTSUPP", 0, "", "SOCKET")
+  end
+  if what == "U" then return .Datagram~nUserName(value)
+  return value
 
 ::method makeString
   expose data

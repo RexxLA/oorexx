@@ -308,6 +308,11 @@ struct Dest
     bool known = false;
     struct sockaddr_storage addr;
     unsigned ifindex = 0;
+    // A UnixDatagramSocket's datagram: its sender, as the system told it
+    // with the datagram (dgramCreds); -1 and false: not told.
+    long long senderPid = -1;
+    bool senderHasUid = false;
+    unsigned long long senderUid = 0;
     Dest() { memset(&addr, 0, sizeof(addr)); }
 };
 
@@ -436,6 +441,7 @@ struct Sock : PeerCheck
     bool unixTargetAbstract = false;   // ... an abstract name (Linux), without its NUL
     bool unixWaiting = false;          // its connect is under way (EINPROGRESS)
     bool unixDgram = false;            // a UnixDatagramSocket's (P16's rest)
+    bool dgramCreds = false;           // ... that asked the system for each datagram's sender (b)
     // One end of a pair (UnixSocket~pair): the process and user that made
     // it, the peer's credentials where the system does not tell them
     // (NetBSD's LOCAL_PEEREID: EINVAL for a socketpair). As Linux tells
@@ -443,6 +449,12 @@ struct Sock : PeerCheck
     bool pairMade = false;
     long long pairPid = -1;
     unsigned long long pairUid = 0;
+#ifdef __APPLE__
+    // A UnixSocket's peer process, read when the connection was made (connect,
+    // accept, adopt): macOS forgets it once the peer has gone, while the
+    // other systems keep it (Rony, 11/12/2026).
+    long long peerPid = -1;
+#endif
 #ifdef _WIN32
     // When it was made (FILETIME's 100 ns): a UnixSocket's peer process must
     // have been created before, or its id has gone to another (unix_peer).
@@ -457,6 +469,22 @@ struct Sock : PeerCheck
     Sock(sock_t f) : fd(f) { }
 #endif
 };
+
+// A connected Unix domain stream socket's peer process, kept now where the
+// system forgets it later (macOS: see peerPid). Not one of AF_UNIX: nothing.
+static void rememberPeer(Sock *s)
+{
+#ifdef __APPLE__
+    pid_t pid = 0;
+    socklen_t len = sizeof(pid);
+    if (getsockopt(s->fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &len) == 0 && pid > 0)
+    {
+        s->peerPid = (long long)pid;
+    }
+#else
+    (void)s;
+#endif
+}
 
 // NetBSD: a socket bound to every address also gets the datagrams of the
 // groups that other sockets on its port joined, and a socket of IPv6 that
@@ -8729,6 +8757,7 @@ RexxMethod2(RexxArrayObject, server_accept, CSELF, cself, double, timeout)
                 setsockopt(fd, SOL_SOCKET, SO_SNDBUF, (const char *)&size, sizeof(size));
             }
             Sock *c = new Sock(fd);
+            rememberPeer(c);           // a UnixServerSocket's client (macOS)
             SSL_CTX *ctx;
             {
                 std::lock_guard<std::mutex> guard(s->mu);
@@ -10175,6 +10204,259 @@ RexxMethod5(RexxArrayObject, udp_send, CSELF, cself, RexxStringObject, data, CST
     }
 }
 
+// What limits a Unix datagram (P16's (e), probes/unix-dgram-size/README.md):
+// the sender's SO_SNDBUF on Linux, macOS, NetBSD and OpenBSD, and on the
+// last three the receiver's SO_RCVBUF too (a datagram bigger than it is
+// ENOBUFS, as a full queue is: the sender cannot tell them apart). So there
+// a UnixDatagramSocket makes its receive buffer as large as the system takes
+// (Rony, 12/12/2026), and a send that the system finds too long
+// (EMSGSIZE) makes the send buffer large enough, once, but never within
+// UNIX_DGRAM_MARGIN of the largest: there a sender takes a datagram as large
+// as its buffer, and a receiver at its largest up to 106 bytes less than its
+// size, a band that would wait for ever.
+#if !defined(_WIN32) && (defined(__APPLE__) || defined(__NetBSD__) || defined(__OpenBSD__))
+  #define UNIX_DGRAM_RECEIVER_LIMITS 1
+#endif
+// Where ENOBUFS is both a full queue and a datagram bigger than the
+// receiver's whole buffer: those three, and FreeBSD (a receiver whose
+// buffer a program made smaller than 8,192 bytes).
+#if defined(UNIX_DGRAM_RECEIVER_LIMITS) || (!defined(_WIN32) && defined(__FreeBSD__))
+  #define UNIX_DGRAM_ENOBUFS_EITHER 1
+#endif
+static const int UNIX_DGRAM_MARGIN = 4096;
+
+#ifdef UNIX_DGRAM_RECEIVER_LIMITS
+// The largest value of opt (SO_SNDBUF, SO_RCVBUF) that the system takes on
+// fd, found by trying (once per process and option), as it reads back:
+// macOS takes up to 512 MiB without an error and keeps 6 or 8 MiB
+// (kern.ipc.maxsockbuf). fd keeps it.
+static int largestBuffer(sock_t fd, int opt)
+{
+    static std::atomic<int> found[2];
+    std::atomic<int> &known = found[opt == SO_RCVBUF ? 1 : 0];
+    int v = known.load();
+    if (v > 0 && setsockopt(fd, SOL_SOCKET, opt, (const char *)&v, sizeof(v)) == 0)
+    {
+        return v;
+    }
+    long lo = 0, hi = 1L << 30;
+    while (lo < hi)
+    {
+        long mid = (lo + hi + 1) / 2;
+        int m = (int)mid;
+        if (setsockopt(fd, SOL_SOCKET, opt, (const char *)&m, sizeof(m)) == 0)
+        {
+            lo = mid;
+        }
+        else
+        {
+            hi = mid - 1;
+        }
+    }
+    v = (int)lo;
+    if (v > 0)
+    {
+        setsockopt(fd, SOL_SOCKET, opt, (const char *)&v, sizeof(v));
+        int back = 0;
+        socklen_type len = sizeof(back);
+        if (getsockopt(fd, SOL_SOCKET, opt, (char *)&back, &len) == 0 && back > 0 && back < v)
+        {
+            v = back;
+        }
+        known.store(v);
+    }
+    return v;
+}
+#endif
+
+// A UnixDatagramSocket's receive buffer, as large as the system takes,
+// where the receiver's buffer limits a datagram.
+static void unixWidenReceive(sock_t fd)
+{
+#ifdef UNIX_DGRAM_RECEIVER_LIMITS
+    largestBuffer(fd, SO_RCVBUF);
+#else
+    (void)fd;
+#endif
+}
+
+// After EMSGSIZE for a datagram of size bytes: makes fd's send buffer large
+// enough for it, if the system takes that; true if it did (send again).
+static bool unixWidenSend(sock_t fd, size_t size)
+{
+#if defined(_WIN32) || defined(__FreeBSD__) || defined(__sun)
+    // Windows has no Unix datagrams; FreeBSD (8,192) and Solaris (65,536)
+    // have a limit no buffer changes.
+    (void)fd; (void)size;
+    return false;
+#else
+    int now = 0;
+    socklen_type len = sizeof(now);
+    if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, (char *)&now, &len) != 0)
+    {
+        return false;
+    }
+    if (size > (size_t)(INT_MAX - 2 * UNIX_DGRAM_MARGIN))
+    {
+        return false;
+    }
+    int want = (int)size + UNIX_DGRAM_MARGIN;
+  #ifdef UNIX_DGRAM_RECEIVER_LIMITS
+    // A probe socket, so that fd's own buffer is not changed by the search.
+    sock_t probe = socket(AF_UNIX, SOCK_DGRAM, 0);
+    int largest = 0;
+    if (probe != BAD_SOCKET)
+    {
+        largest = largestBuffer(probe, SO_SNDBUF);
+        int rcvLargest = largestBuffer(probe, SO_RCVBUF);
+        if (rcvLargest > 0 && rcvLargest < largest)
+        {
+            largest = rcvLargest;
+        }
+        closesock(probe);
+    }
+    // The send buffer never above largest - UNIX_DGRAM_MARGIN: there a
+    // sender takes a datagram as large as its buffer, and a receiver at its
+    // largest takes up to 106 bytes less than its size (measured).
+    if (largest <= UNIX_DGRAM_MARGIN || size > (size_t)(largest - UNIX_DGRAM_MARGIN))
+    {
+        return false;                  // no receiver here could take it
+    }
+    if (want > largest - UNIX_DGRAM_MARGIN)
+    {
+        want = largest - UNIX_DGRAM_MARGIN;
+    }
+  #endif
+    if (want <= now)
+    {
+        return false;                  // as large already: the limit is not the buffer
+    }
+    return setsockopt(fd, SOL_SOCKET, SO_SNDBUF, (const char *)&want, sizeof(want)) == 0;
+#endif
+}
+
+// Each datagram's sender (P16's (b), Rony 11/12/2026), where the system
+// tells it with the datagram: Linux (SO_PASSCRED, SCM_CREDENTIALS: the
+// sender's real user id), FreeBSD (LOCAL_CREDS_PERSISTENT, SCM_CREDS2),
+// NetBSD (LOCAL_CREDS, SCM_CREDS), Solaris and illumos (SO_RECVUCRED,
+// SCM_UCRED). The real user id everywhere (Rony, 12/12/2026): the only one
+// Linux tells with a datagram; the BSDs and Solaris tell both. A
+// connection's peer is its effective user id. macOS, OpenBSD and Windows
+// have no way: DGRAM_SENDER undefined.
+#if defined(__linux__) && defined(SO_PASSCRED)
+  #define DGRAM_SENDER 1
+#elif defined(__FreeBSD__) && defined(LOCAL_CREDS_PERSISTENT) && defined(SCM_CREDS2)
+  #define DGRAM_SENDER 1
+#elif defined(__NetBSD__) && defined(LOCAL_CREDS) && defined(SCM_CREDS)
+  #define DGRAM_SENDER 1
+#elif defined(__sun) && defined(SO_RECVUCRED) && defined(SCM_UCRED)
+  #define DGRAM_SENDER 1
+#endif
+
+// Asks the system to tell each datagram's sender on a UnixDatagramSocket's
+// fd: true if it will.
+static bool askForSenders(sock_t fd)
+{
+#ifdef DGRAM_SENDER
+    int on = 1;
+  #if defined(__linux__)
+    return setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &on, sizeof(on)) == 0;
+  #elif defined(__FreeBSD__)
+    return setsockopt(fd, 0, LOCAL_CREDS_PERSISTENT, &on, sizeof(on)) == 0;
+  #elif defined(__NetBSD__)
+    return setsockopt(fd, 0, LOCAL_CREDS, &on, sizeof(on)) == 0;
+  #else
+    return setsockopt(fd, SOL_SOCKET, SO_RECVUCRED, &on, sizeof(on)) == 0;
+  #endif
+#else
+    (void)fd;
+    return false;
+#endif
+}
+
+// One datagram from a UnixDatagramSocket's fd that asked for its senders
+// (askForSenders), as recvfrom, and its sender in dest.
+static long receiveWithSender(sock_t fd, std::vector<char> &buf, int flags, struct sockaddr_storage &from,
+                              socklen_type &fromLen, Dest &dest)
+{
+#ifdef DGRAM_SENDER
+    struct iovec iov;
+    iov.iov_base = buf.data();
+    iov.iov_len = buf.size();
+    union
+    {
+        struct cmsghdr align;
+        char bytes[4096];              // NetBSD's sockcred has every group in it
+    } control;
+    struct msghdr m;
+    memset(&m, 0, sizeof(m));
+    m.msg_name = &from;
+    m.msg_namelen = fromLen;
+    m.msg_iov = &iov;
+    m.msg_iovlen = 1;
+    m.msg_control = control.bytes;
+    m.msg_controllen = sizeof(control.bytes);
+    long n = (long)recvmsg(fd, &m, flags);
+    if (n < 0)
+    {
+        return n;
+    }
+    fromLen = m.msg_namelen;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c != nullptr; c = CMSG_NXTHDR(&m, c))
+    {
+        if (c->cmsg_level != SOL_SOCKET)
+        {
+            continue;
+        }
+  #if defined(__linux__)
+        if (c->cmsg_type == SCM_CREDENTIALS && c->cmsg_len >= CMSG_LEN(sizeof(struct ucred)))
+        {
+            struct ucred u;
+            memcpy(&u, CMSG_DATA(c), sizeof(u));
+            dest.senderPid = u.pid > 0 ? (long long)u.pid : -1;   // 0: not in our pid namespace
+            dest.senderHasUid = true;
+            dest.senderUid = (unsigned long long)u.uid;
+        }
+  #elif defined(__FreeBSD__)
+        if (c->cmsg_type == SCM_CREDS2 && c->cmsg_len >= CMSG_LEN(sizeof(struct sockcred2)))
+        {
+            struct sockcred2 u;
+            memcpy(&u, CMSG_DATA(c), sizeof(u));
+            dest.senderPid = u.sc_pid > 0 ? (long long)u.sc_pid : -1;
+            dest.senderHasUid = true;
+            dest.senderUid = (unsigned long long)u.sc_uid;   // the real id
+        }
+  #elif defined(__NetBSD__)
+        if (c->cmsg_type == SCM_CREDS && c->cmsg_len >= CMSG_LEN(sizeof(struct sockcred)))
+        {
+            struct sockcred u;
+            memcpy(&u, CMSG_DATA(c), sizeof(u));
+            dest.senderPid = u.sc_pid > 0 ? (long long)u.sc_pid : -1;
+            dest.senderHasUid = true;
+            dest.senderUid = (unsigned long long)u.sc_uid;   // the real id
+        }
+  #else
+        if (c->cmsg_type == SCM_UCRED)
+        {
+            const ucred_t *u = (const ucred_t *)CMSG_DATA(c);
+            pid_t pid = ucred_getpid(u);
+            uid_t uid = ucred_getruid(u);                       // the real id
+            dest.senderPid = pid > 0 ? (long long)pid : -1;
+            if (uid != (uid_t)-1)
+            {
+                dest.senderHasUid = true;
+                dest.senderUid = (unsigned long long)uid;
+            }
+        }
+  #endif
+    }
+    return n;
+#else
+    (void)dest;
+    return (long)recvfrom(fd, buf.data(), (int)buf.size(), flags, (struct sockaddr *)&from, &fromLen);
+#endif
+}
+
 // One datagram from fd, as recvfrom, and where it was sent to when the
 // socket asks (wantDest, filter); dropped: see notJoined.
 static long receiveOne(Sock *s, sock_t fd, std::vector<char> &buf, struct sockaddr_storage &from,
@@ -10182,6 +10464,10 @@ static long receiveOne(Sock *s, sock_t fd, std::vector<char> &buf, struct sockad
 {
     dropped = false;
     dest = Dest();
+    if (s->dgramCreds)
+    {
+        return receiveWithSender(fd, buf, flags, from, fromLen, dest);
+    }
     if (!s->wantDest && !s->filter)
     {
         return (long)recvfrom(fd, buf.data(), (int)buf.size(), flags, (struct sockaddr *)&from, &fromLen);
@@ -10210,19 +10496,49 @@ static long receiveOne(Sock *s, sock_t fd, std::vector<char> &buf, struct sockad
 static void unixDatagramRoom(sock_t fd, std::vector<char> &buf)
 {
     size_t want = 65536;
+#ifdef __linux__
     int rcv = 0;
     socklen_type len = sizeof(rcv);
     if (getsockopt(fd, SOL_SOCKET, SO_RCVBUF, (char *)&rcv, &len) == 0 && rcv > 0 && (size_t)rcv > want)
     {
         want = (size_t)rcv;
     }
-#ifdef __linux__
     char c;
     ssize_t n = recv(fd, &c, 1, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT);
     if (n > 0 && (size_t)n > want)
     {
         want = (size_t)n;
     }
+#elif !defined(_WIN32)
+    // What waits (FIONREAD: every datagram queued, or the next one), which
+    // the next datagram does not exceed; else the socket's buffer. Not the
+    // buffer alone: on macOS and the BSDs it is made as large as the system
+    // takes (unixWidenReceive), megabytes for every receive.
+    int queued = -1;
+  #ifdef FIONREAD
+    if (ioctl(fd, FIONREAD, &queued) != 0)
+    {
+        queued = -1;
+    }
+  #endif
+    if (queued >= 0)
+    {
+        if ((size_t)queued > want)
+        {
+            want = (size_t)queued;
+        }
+    }
+    else
+    {
+        int rcv = 0;
+        socklen_type len = sizeof(rcv);
+        if (getsockopt(fd, SOL_SOCKET, SO_RCVBUF, (char *)&rcv, &len) == 0 && rcv > 0 && (size_t)rcv > want)
+        {
+            want = (size_t)rcv;
+        }
+    }
+#else
+    (void)fd;                          // Windows: no Unix datagrams
 #endif
     if (buf.size() < want)
     {
@@ -10358,12 +10674,26 @@ static RexxArrayObject udpReceive(RexxMethodContext *context, Sock *s, double ti
             {
                 addressText((struct sockaddr *)&me, local, localPort);
             }
-            RexxArrayObject r = context->NewArray(5);
+            RexxArrayObject r = context->NewArray(8);
             context->ArrayAppendString(r, "OK", 2);
             context->ArrayAppend(r, context->NewString(buf.data(), (size_t)n));
             context->ArrayAppendString(r, host.c_str(), host.size());
             context->ArrayAppend(r, context->WholeNumber(port));
             context->ArrayAppendString(r, local.c_str(), local.size());
+            if (s->unixDgram)
+            {
+                // A UnixDatagramSocket's: the sender's process and user id
+                // ("": not told), and 0, or why the system tells neither.
+                std::string pid = dest.senderPid >= 0 ? std::to_string(dest.senderPid) : "";
+                std::string uid = dest.senderHasUid ? std::to_string(dest.senderUid) : "";
+                context->ArrayAppendString(r, pid.c_str(), pid.size());
+                context->ArrayAppendString(r, uid.c_str(), uid.size());
+#ifdef _WIN32
+                context->ArrayAppend(r, context->WholeNumber(s->dgramCreds ? 0 : WSAEOPNOTSUPP));
+#else
+                context->ArrayAppend(r, context->WholeNumber(s->dgramCreds ? 0 : EOPNOTSUPP));
+#endif
+            }
             return r;
         }
         if (interrupted(e))
@@ -11583,6 +11913,12 @@ RexxMethod2(RexxArrayObject, sock_adopt_handle, CSTRING, handle, CSTRING, kind)
     {
         s->unixDgram = true;
         s->connected = k.connected;
+        s->dgramCreds = askForSenders(s->fd);
+        unixWidenReceive(s->fd);
+    }
+    if (want == "UNIX")
+    {
+        rememberPeer(s);
     }
     RexxArrayObject r = statusResult(context, "OK", context->NewPointer(s));
     context->ArrayAppendString(r, k.peer.c_str(), k.peer.size());
@@ -14763,6 +15099,7 @@ static RexxArrayObject unixDone(RexxMethodContext *context, Sock *s)
 {
     s->unixWaiting = false;
     s->unixTarget.clear();
+    rememberPeer(s);
     return statusResult(context, "OK", context->NewPointer(s));
 }
 
@@ -15047,6 +15384,11 @@ static Sock *unixEnd(sock_t fd, bool dgram, bool connected)
     Sock *s = new Sock(fd);
     s->unixDgram = dgram;
     s->connected = connected;
+    if (dgram)
+    {
+        s->dgramCreds = askForSenders(fd);
+        unixWidenReceive(fd);
+    }
     return s;
 }
 
@@ -15393,6 +15735,7 @@ RexxMethod5(RexxArrayObject, unix_dgram_send, CSELF, cself, RexxStringObject, da
     bool hasDeadline = timeout >= 0;
     Clock::time_point deadline = deadlineFrom(hasDeadline ? timeout : 0);
     Clock::time_point sliceEnd = Clock::now() + std::chrono::milliseconds(SLICE_MS);
+    bool widened = false;
     for (;;)
     {
         long n = to ? (long)sendto(s->fd, p, (int)size, SEND_FLAGS, (struct sockaddr *)&a, len)
@@ -15406,6 +15749,27 @@ RexxMethod5(RexxArrayObject, unix_dgram_send, CSELF, cself, RexxStringObject, da
         {
             continue;
         }
+#ifndef _WIN32
+        // Too long for the send buffer: a larger one, once (P16's (e)).
+        if (e == EMSGSIZE && !widened)
+        {
+            widened = true;
+            if (unixWidenSend(s->fd, size))
+            {
+                continue;
+            }
+        }
+  #ifdef __linux__
+        // Linux's full queue is EAGAIN; its ENOBUFS is a datagram larger
+        // than the system can take in one piece (above 4,263,616 bytes on
+        // x86_64, measured; more on 64-bit ARM), which waiting does not
+        // change.
+        if (e == ENOBUFS)
+        {
+            return errorResult(context, EMSGSIZE);
+        }
+  #endif
+#endif
 #ifdef _WIN32
         if (wouldBlock(e) || e == WSAENOBUFS)
 #else
@@ -15413,12 +15777,20 @@ RexxMethod5(RexxArrayObject, unix_dgram_send, CSELF, cself, RexxStringObject, da
 #endif
         {
             // The receiver's queue is full: it empties as the receiver reads.
+            // (On macOS and the BSDs ENOBUFS may also be a datagram bigger
+            // than the receiver's whole buffer: the timeout says both.)
             if (s->closing)
             {
                 return closedResult(context);
             }
             if (hasDeadline && Clock::now() >= deadline)
             {
+#ifdef UNIX_DGRAM_ENOBUFS_EITHER
+                if (e == ENOBUFS)
+                {
+                    return statusResult(context, "TIMEOUT", context->String("ENOBUFS"));
+                }
+#endif
                 return statusResult(context, "TIMEOUT");
             }
             if (Clock::now() >= sliceEnd)
@@ -15519,7 +15891,7 @@ struct PeerCred
     std::string sid;                   // Windows
     std::string name;
     int userErr = 0;                   // Windows: why the user is not known
-    bool ended = false;                // Windows: the peer's process has ended
+    bool ended = false;                // Windows: no process of that id, or another one
 };
 
 static RexxArrayObject peerNotHere(RexxMethodContext *context, const char *what)
@@ -15545,8 +15917,12 @@ static int peerCredentials(sock_t fd, PeerCred &c, bool wantName, unsigned long 
     }
     c.pid = (long long)pid;
     // Windows tells the process, not its user: the user is that process's,
-    // read now. It must still be the same process: running, and made before
-    // the socket (else the id has gone to another process: Rony, 11/12/2026).
+    // read now. It must still be the same process: made before the socket
+    // (else the id has gone to another process). One that has ended is
+    // still the peer: Windows keeps it, and its token, while our connection
+    // is open, and does not give its id again (measured: Rony,
+    // probes/windows-unix-peer, 11/12/2026). Only no process of that id at
+    // all is "has ended".
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (process == nullptr && GetLastError() == ERROR_INVALID_PARAMETER)
     {
@@ -15555,13 +15931,8 @@ static int peerCredentials(sock_t fd, PeerCred &c, bool wantName, unsigned long 
     }
     if (process != nullptr)
     {
-        DWORD code = 0;
         FILETIME created, exited, kernel, user;
-        if (GetExitCodeProcess(process, &code) && code != STILL_ACTIVE)
-        {
-            c.ended = true;
-        }
-        else if (since != 0 && GetProcessTimes(process, &created, &exited, &kernel, &user))
+        if (since != 0 && GetProcessTimes(process, &created, &exited, &kernel, &user))
         {
             unsigned long long at = ((unsigned long long)created.dwHighDateTime << 32) | created.dwLowDateTime;
             c.ended = at > since;
@@ -15729,7 +16100,34 @@ RexxMethod2(RexxArrayObject, unix_peer, CSELF, cself, CSTRING, what)
 #else
     int e = peerCredentials(s->fd, c, what[0] == 'U');
 #endif
+#ifdef __APPLE__
+    if (s->peerPid >= 0)
+    {
+        c.pid = s->peerPid;            // as it was when the connection was made
+    }
+#endif
 #ifndef _WIN32
+    if (s->unixDgram && !s->pairMade)
+    {
+        // A datagram socket's peer: only an end of a pair has one that the
+        // system may tell (Linux: SO_PEERCRED, the pair's maker). connect
+        // gives none: Linux answers pid 0 and uid -1, the others an error.
+        if (e != 0 || c.pid <= 0)
+        {
+            c.pid = -1;
+        }
+        if (e != 0 || (c.hasUid && c.uid == (unsigned long long)(uid_t)-1))
+        {
+            c.hasUid = false;
+        }
+        e = 0;
+        if (c.pid < 0 && !c.hasUid)
+        {
+            return errorArray(context, std::string("the peer's ") + (what[0] == 'P' ? "process" : "user") +
+                              " is not known: a datagram socket's peer is known only for a pair",
+                              "EOPNOTSUPP", EOPNOTSUPP, "", "SOCKET");
+        }
+    }
     if (s->pairMade && (e != 0 || c.pid < 0 || !c.hasUid))
     {
         // the system does not say for a pair: its maker
@@ -15760,6 +16158,14 @@ RexxMethod2(RexxArrayObject, unix_peer, CSELF, cself, CSTRING, what)
     std::string value;
     if (what[0] == 'P')
     {
+#ifdef __APPLE__
+        if (c.pid < 0)
+        {
+            // macOS tells it only while the peer is there: it ended before
+            // the connection was accepted (or adopted) here
+            return errorArray(context, "the peer's process has ended", "ESRCH", ESRCH, "", "SOCKET");
+        }
+#endif
         if (c.pid < 0)
         {
             return peerNotHere(context, "process");
@@ -15790,6 +16196,29 @@ RexxMethod2(RexxArrayObject, unix_peer, CSELF, cself, CSTRING, what)
 #endif
     }
     return statusResult(context, "OK", context->String(value.c_str(), value.size()));
+}
+
+// nUserName(uid) (Datagram, class): the name of the user of that id, or the
+// id where the system has no name for it (as peerUser).
+RexxMethod1(RexxStringObject, unix_user_name, CSTRING, uid)
+{
+    std::string name = uid;
+#ifndef _WIN32
+    char *end = nullptr;
+    errno = 0;
+    unsigned long long id = strtoull(uid, &end, 10);
+    if (errno == 0 && end != uid && *end == '\0')
+    {
+        struct passwd pw, *found = nullptr;
+        std::vector<char> buf(16384);
+        if (getpwuid_r((uid_t)id, &pw, buf.data(), buf.size(), &found) == 0 && found != nullptr &&
+            found->pw_name != nullptr)
+        {
+            name = found->pw_name;
+        }
+    }
+#endif
+    return context->String(name.c_str(), name.size());
 }
 
 // nAdopt(pointer): a TCPServerSocket's CSELF that nUnixListen made.
@@ -15828,6 +16257,7 @@ static RexxMethodEntry oosockets_methods[] =
     REXX_METHOD(unix_drop,       unix_drop),
     REXX_METHOD(unix_listen,     unix_listen),
     REXX_METHOD(unix_peer,       unix_peer),
+    REXX_METHOD(unix_user_name,  unix_user_name),
     REXX_METHOD(unix_pair,       unix_pair),
     REXX_METHOD(unix_dgram_open, unix_dgram_open),
     REXX_METHOD(unix_dgram_send, unix_dgram_send),
