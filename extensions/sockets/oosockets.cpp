@@ -108,6 +108,10 @@
   #include <ncrypt.h>
   #include <mstcpip.h>
   #include <mswsock.h>                     // WSARecvMsg (P26)
+  #include <sddl.h>                        // ConvertSidToStringSidA: the peer's user (P16's rest)
+  #ifndef SIO_AF_UNIX_GETPEERPID
+    #define SIO_AF_UNIX_GETPEERPID _WSAIOR(IOC_VENDOR, 256)
+  #endif
   #ifndef SIO_UDP_CONNRESET
     #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
   #endif
@@ -144,6 +148,14 @@
     #include <sys/sockio.h>               // SIOCATMARK there
   #endif
   #include <sys/stat.h>
+  #include <pwd.h>                         // getpwuid_r: the peer's user (P16's rest)
+  #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__DragonFly__)
+    #include <sys/param.h>                 // __FreeBSD_version
+    #include <sys/ucred.h>                 // xucred, LOCAL_PEERCRED
+  #endif
+  #if defined(__sun)
+    #include <ucred.h>                     // getpeerucred
+  #endif
   typedef struct sockaddr_un UnixAddr;     // Unix domain sockets (P16)
   typedef int sock_t;
   typedef socklen_t socklen_type;
@@ -265,6 +277,9 @@ struct HostLookup
     int rc[3] = {0, 0, 0};
     bool waiting = false;              // IPv4's answer waits for IPv6's (until waitEnd)
     std::chrono::steady_clock::time_point waitEnd;
+    // when this connect asked its questions: a kept answer (LOOKUP_KEEP_MS)
+    // came before it, and the resolution delay counts from here then
+    std::chrono::steady_clock::time_point asked = std::chrono::steady_clock::now();
     bool done = false;                 // every part has ended
     bool hadAddr = false;
     int err = 0;                       // when done without addresses: the error
@@ -418,8 +433,29 @@ struct Sock : PeerCheck
     unsigned long long unixDev = 0;
     unsigned long long unixIno = 0;
     std::string unixTarget;            // the client's: the path it connects to
+    bool unixTargetAbstract = false;   // ... an abstract name (Linux), without its NUL
     bool unixWaiting = false;          // its connect is under way (EINPROGRESS)
+    bool unixDgram = false;            // a UnixDatagramSocket's (P16's rest)
+    // One end of a pair (UnixSocket~pair): the process and user that made
+    // it, the peer's credentials where the system does not tell them
+    // (NetBSD's LOCAL_PEEREID: EINVAL for a socketpair). As Linux tells
+    // them: the maker's, also after an end was handed to another process.
+    bool pairMade = false;
+    long long pairPid = -1;
+    unsigned long long pairUid = 0;
+#ifdef _WIN32
+    // When it was made (FILETIME's 100 ns): a UnixSocket's peer process must
+    // have been created before, or its id has gone to another (unix_peer).
+    unsigned long long madeAt = 0;
+    Sock(sock_t f) : fd(f)
+    {
+        FILETIME now;
+        GetSystemTimeAsFileTime(&now);
+        madeAt = ((unsigned long long)now.dwHighDateTime << 32) | now.dwLowDateTime;
+    }
+#else
     Sock(sock_t f) : fd(f) { }
+#endif
 };
 
 // NetBSD: a socket bound to every address also gets the datagrams of the
@@ -1268,6 +1304,17 @@ static void addressText(const struct sockaddr *sa, std::string &host, int &port)
             n++;
         }
         host.assign(u->sun_path, n);
+        if (n == 0 && sizeof(u->sun_path) > 1 && u->sun_path[1] != '\0')
+        {
+            // Linux's abstract name: a NUL, then the name (ours have no NUL
+            // in them; the rest of the structure was cleared)
+            n = 1;
+            while (n < sizeof(u->sun_path) && u->sun_path[n] != '\0')
+            {
+                n++;
+            }
+            host.assign(u->sun_path, n);
+        }
     }
 }
 
@@ -6489,7 +6536,10 @@ static RexxArrayObject connectLookups(RexxMethodContext *context, Sock *s, bool 
                     // addresses wait a little for IPv6's, which are tried
                     // first; then they are tried, and IPv6's join them
                     // when they come. The delay is counted from IPv4's
-                    // answer, not from when it is seen (Rony, 11/12/2026).
+                    // answer, not from when it is seen (Rony, 11/12/2026),
+                    // and, for an answer kept from an earlier connect,
+                    // from when this one asked (Rony, the same day: a
+                    // kept answer had used the delay up before).
                     Clock::time_point now = Clock::now();
                     if (!h.waiting)
                     {
@@ -6499,6 +6549,10 @@ static RexxArrayObject connectLookups(RexxMethodContext *context, Sock *s, bool 
                         if (answered == Clock::time_point() || answered > now)
                         {
                             answered = now;    // answered without a thread
+                        }
+                        if (answered < h.asked)
+                        {
+                            answered = h.asked;
                         }
                         h.waitEnd = answered + std::chrono::milliseconds(delay > 0 ? delay : RESOLUTION_DELAY_MS);
                     }
@@ -7845,15 +7899,16 @@ static void datagramBuffers(sock_t fd);
 RexxMethod2(RexxObjectPtr, socket_options, CSTRING, kind, CSTRING, first)
 {
     bool multicast = strcmp(kind, "MULTICAST") == 0;
-    bool unixDomain = strcmp(kind, "UNIX") == 0;           // P16: one socket, of AF_UNIX
-    int type = strcmp(kind, "TCP") == 0 || unixDomain ? SOCK_STREAM : SOCK_DGRAM;
+    bool unixDgram = strcmp(kind, "UNIXDGRAM") == 0;       // P16's rest: UnixDatagramSocket
+    bool unixDomain = strcmp(kind, "UNIX") == 0 || unixDgram;   // P16: one socket, of AF_UNIX
+    int type = (strcmp(kind, "TCP") == 0 || unixDomain) && !unixDgram ? SOCK_STREAM : SOCK_DGRAM;
     bool six = strcmp(first, "IPv6") == 0;
     sock_t scratch[2];
     scratch[0] = socket(unixDomain ? AF_UNIX : six ? AF_INET6 : AF_INET, type, 0);
     scratch[1] = unixDomain ? BAD_SOCKET : socket(six ? AF_INET : AF_INET6, type, 0);
     for (sock_t fd : scratch)
     {
-        if (fd != BAD_SOCKET && type == SOCK_DGRAM)
+        if (fd != BAD_SOCKET && type == SOCK_DGRAM && !unixDomain)
         {
             datagramBuffers(fd);          // as every UDP socket of ours
         }
@@ -9737,6 +9792,22 @@ static RexxArrayObject datagramTarget(RexxMethodContext *context, Sock *s, const
 static void noteBound(Sock *s, sock_t fd);
 static int disconnectSocket(sock_t fd, const struct sockaddr_storage &bound, socklen_type boundLen);
 
+// A UDP socket that the system has connected to itself (it gave the socket
+// the very port it connects to: nobody is there, and the socket would
+// receive its own datagrams): the connect is undone and refused, as TCP's
+// and DTLS's are (Rony, 11/12/2026, udpself.rex). bound: what it was bound
+// to before (noteBound).
+static bool udpSelfRefused(sock_t fd, const struct sockaddr_storage &bound, socklen_type boundLen)
+{
+    if (!connectedToItself(fd))
+    {
+        return false;
+    }
+    disconnectSocket(fd, bound, boundLen);
+    connReset(fd, false);
+    return true;
+}
+
 RexxMethod4(RexxArrayObject, udp_connect, CSELF, cself, CSTRING, host, CSTRING, port, double, left)
 {
     Sock *s = (Sock *)cself;
@@ -9777,6 +9848,11 @@ RexxMethod4(RexxArrayObject, udp_connect, CSELF, cself, CSTRING, host, CSTRING, 
         {
             return errorResult(context, lastError());
         }
+        if (udpSelfRefused(fd, s->bound, s->boundLen))
+        {
+            s->connected = false;
+            return errorResult(context, refusedError());
+        }
         s->connIndex = index;
         s->connected = true;
         connReset(fd, true);
@@ -9814,6 +9890,12 @@ RexxMethod4(RexxArrayObject, udp_connect, CSELF, cself, CSTRING, host, CSTRING, 
         {
             return errorResult(context, lastError());
         }
+        if (v4 ? udpSelfRefused(s->helper, s->helperBound, s->helperBoundLen)
+               : udpSelfRefused(s->fd, s->bound, s->boundLen))
+        {
+            s->connected = false;
+            return errorResult(context, refusedError());
+        }
         s->only = v4 ? 4 : 6;
         s->connected = true;
         return statusResult(context, "OK");
@@ -9826,6 +9908,11 @@ RexxMethod4(RexxArrayObject, udp_connect, CSELF, cself, CSTRING, host, CSTRING, 
     if (connect(s->fd, (struct sockaddr *)&to, toLen) != 0)
     {
         return errorResult(context, lastError());
+    }
+    if (udpSelfRefused(s->fd, s->bound, s->boundLen))
+    {
+        s->connected = false;
+        return errorResult(context, refusedError());
     }
     s->connected = true;
     connReset(s->fd, true);
@@ -9967,6 +10054,10 @@ RexxMethod1(RexxArrayObject, udp_disconnect, CSELF, cself)
 // measured, platforms.yml).
 static size_t maxDatagram(const struct sockaddr *to)
 {
+    if (to->sa_family == AF_UNIX)
+    {
+        return (size_t)0x7fffffff;     // the system's own limit (P16's rest)
+    }
     if (to->sa_family == AF_INET6
         && !IN6_IS_ADDR_V4MAPPED(&((const struct sockaddr_in6 *)to)->sin6_addr))
     {
@@ -10112,6 +10203,33 @@ static long receiveOne(Sock *s, sock_t fd, std::vector<char> &buf, struct sockad
     return n;
 }
 
+// A UnixDatagramSocket's datagram may be bigger than UDP's 64 KiB (Linux:
+// as big as the sender's buffer, 208 KiB and more): the buffer is made as
+// big as the socket's own buffer, and on Linux as the next datagram, which
+// it says (MSG_TRUNC with MSG_PEEK), so that nothing is cut off.
+static void unixDatagramRoom(sock_t fd, std::vector<char> &buf)
+{
+    size_t want = 65536;
+    int rcv = 0;
+    socklen_type len = sizeof(rcv);
+    if (getsockopt(fd, SOL_SOCKET, SO_RCVBUF, (char *)&rcv, &len) == 0 && rcv > 0 && (size_t)rcv > want)
+    {
+        want = (size_t)rcv;
+    }
+#ifdef __linux__
+    char c;
+    ssize_t n = recv(fd, &c, 1, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT);
+    if (n > 0 && (size_t)n > want)
+    {
+        want = (size_t)n;
+    }
+#endif
+    if (buf.size() < want)
+    {
+        buf.resize(want);
+    }
+}
+
 // nReceive(timeout): "OK", data, address, port and the address the
 // datagram came to (on every address, as the system says: P26; where it
 // does not, the socket's own, "::" or "0.0.0.0"); or "TIMEOUT"; or "AGAIN"
@@ -10135,6 +10253,10 @@ static RexxArrayObject udpReceive(RexxMethodContext *context, Sock *s, double ti
         // The sockets to read (readOrder): the first that has a datagram,
         // or an error to report, ends the round.
         readOrder(s, order, index);
+        if (s->unixDgram)
+        {
+            unixDatagramRoom(s->fd, buf);
+        }
         struct sockaddr_storage from;
         socklen_type fromLen = sizeof(from);
         bool dropped = false;
@@ -10227,6 +10349,7 @@ static RexxArrayObject udpReceive(RexxMethodContext *context, Sock *s, double ti
             int localPort = 0;
             struct sockaddr_storage me;
             socklen_type meLen = sizeof(me);
+            memset(&me, 0, sizeof(me));        // AF_UNIX: a system may fill in the family alone
             if (dest.known)
             {
                 addressText((struct sockaddr *)&dest.addr, local, localPort);
@@ -11408,7 +11531,7 @@ static std::string handleWords(const HandleKind &k)
 // Unix domain socket's path ("" for others); "WRONG" and what the socket is;
 // or an error (not a socket). kind: "TCP" (a connected TCP socket), "UNIX"
 // (a connected Unix domain stream socket), "TCPSERVER", "UNIXSERVER" (one
-// that listens), "UDP".
+// that listens), "UDP", "UNIXDGRAM" (a Unix domain datagram socket).
 RexxMethod2(RexxArrayObject, sock_adopt_handle, CSTRING, handle, CSTRING, kind)
 {
     sock_t fd;
@@ -11440,7 +11563,8 @@ RexxMethod2(RexxArrayObject, sock_adopt_handle, CSTRING, handle, CSTRING, kind)
               want == "UNIX" ? k.family == AF_UNIX && k.type == SOCK_STREAM && k.connected :
               want == "TCPSERVER" ? inet && k.type == SOCK_STREAM && k.listening :
               want == "UNIXSERVER" ? k.family == AF_UNIX && k.type == SOCK_STREAM && k.listening :
-              want == "UDP" ? inet && k.type == SOCK_DGRAM : false;
+              want == "UDP" ? inet && k.type == SOCK_DGRAM :
+              want == "UNIXDGRAM" ? k.family == AF_UNIX && k.type == SOCK_DGRAM : false;
     if (!ok)
     {
         std::string what = handleWords(k);
@@ -11453,6 +11577,11 @@ RexxMethod2(RexxArrayObject, sock_adopt_handle, CSTRING, handle, CSTRING, kind)
     {
         datagramBuffers(fd);           // as every UDP socket of ours: only made larger
         connReset(fd, k.connected);
+        s->connected = k.connected;
+    }
+    if (want == "UNIXDGRAM")
+    {
+        s->unixDgram = true;
         s->connected = k.connected;
     }
     RexxArrayObject r = statusResult(context, "OK", context->NewPointer(s));
@@ -14448,27 +14577,55 @@ RexxMethod4(RexxArrayObject, sockets_poll, RexxArrayObject, objects, CSTRING, ki
 
 static const char *const UNIX_NOT_HERE = "Unix domain sockets are not supported on this system";
 
-// A sockaddr_un with the path: false if it does not fit (sun_path: 108
-// bytes on Linux and Windows, 104 on macOS and the BSDs, with the final
-// zero).
-static bool unixAddress(const char *path, UnixAddr &a, socklen_type &len)
+// Linux's abstract names (P16's rest): a name in a namespace of its own,
+// not a file, given as the path with a NUL byte first ("00"x"name", as
+// Linux and Python write it). Linux alone has them; elsewhere 48.3.
+#ifdef __linux__
+  #define UNIX_ABSTRACT 1
+#endif
+
+#ifndef UNIX_ABSTRACT
+static RexxArrayObject unixNoAbstract(RexxMethodContext *context)
 {
-    size_t n = strlen(path);
+#ifdef _WIN32
+    int e = WSAEOPNOTSUPP;
+#else
+    int e = EOPNOTSUPP;
+#endif
+    return errorArray(context, "abstract names are not supported on this system", "EOPNOTSUPP", e, "", "SOCKET");
+}
+#endif
+
+// A sockaddr_un with the path, or the abstract name (without its NUL):
+// false if it does not fit (sun_path: 108 bytes on Linux and Windows, 104
+// on macOS and the BSDs; a path with its final zero, an abstract name with
+// the NUL before it).
+static bool unixAddress(const std::string &name, bool abstract, UnixAddr &a, socklen_type &len)
+{
+    size_t n = name.size();
     memset(&a, 0, sizeof(a));
     if (n == 0 || n >= sizeof(a.sun_path))
     {
         return false;
     }
     a.sun_family = AF_UNIX;
-    memcpy(a.sun_path, path, n);
+    if (abstract)
+    {
+        memcpy(a.sun_path + 1, name.data(), n);  // sun_path[0] stays 0
+        len = (socklen_type)(offsetof(UnixAddr, sun_path) + 1 + n);
+        return true;
+    }
+    memcpy(a.sun_path, name.data(), n);
     len = (socklen_type)(offsetof(UnixAddr, sun_path) + n + 1);
     return true;
 }
 
-static RexxArrayObject unixTooLong(RexxMethodContext *context)
+static RexxArrayObject unixTooLong(RexxMethodContext *context, bool abstract)
 {
     UnixAddr a;
-    std::string text = "path too long: at most " + std::to_string(sizeof(a.sun_path) - 1) + " bytes on this system";
+    std::string text = abstract
+        ? "name too long: at most " + std::to_string(sizeof(a.sun_path) - 1) + " bytes after the null byte"
+        : "path too long: at most " + std::to_string(sizeof(a.sun_path) - 1) + " bytes on this system";
     return errorArray(context, text, "ENAMETOOLONG", ENAMETOOLONG, "", "SOCKET");
 }
 
@@ -14619,7 +14776,7 @@ static RexxArrayObject unixStep(RexxMethodContext *context, Sock *s, double time
     Clock::time_point sliceEnd = Clock::now() + std::chrono::milliseconds(SLICE_MS);
     UnixAddr a;
     socklen_type len = 0;
-    unixAddress(s->unixTarget.c_str(), a, len);
+    unixAddress(s->unixTarget, s->unixTargetAbstract, a, len);
     for (;;)
     {
         int e = 0;
@@ -14706,8 +14863,8 @@ static RexxArrayObject unixStep(RexxMethodContext *context, Sock *s, double time
         if (e != 0)
         {
             // A path that is not there: so said on every system (Windows
-            // names it otherwise).
-            if (unixWhatIsThere(s->unixTarget.c_str()) == 0)
+            // names it otherwise). An abstract name that nobody has: refused.
+            if (!s->unixTargetAbstract && unixWhatIsThere(s->unixTarget.c_str()) == 0)
             {
                 freeSock(s);
                 return errorArray(context, "no such file", "ENOENT", ENOENT, "", "SOCKET");
@@ -14733,17 +14890,23 @@ static RexxArrayObject unixStep(RexxMethodContext *context, Sock *s, double time
     }
 }
 
-// nUnixConnect(path, timeout): see unixStep; timeout < 0: as long as it
-// takes.
-RexxMethod2(RexxArrayObject, unix_connect, CSTRING, path, double, timeout)
+// nUnixConnect(path, abstract, timeout): see unixStep; timeout < 0: as
+// long as it takes. abstract: path is an abstract name, without its NUL.
+RexxMethod3(RexxArrayObject, unix_connect, CSTRING, path, logical_t, abstract, double, timeout)
 {
+#ifndef UNIX_ABSTRACT
+    if (abstract)
+    {
+        return unixNoAbstract(context);
+    }
+#endif
     UnixAddr a;
     socklen_type len = 0;
-    if (!unixAddress(path, a, len))
+    if (!unixAddress(path, abstract != 0, a, len))
     {
-        return unixTooLong(context);
+        return unixTooLong(context, abstract != 0);
     }
-    if (unixWhatIsThere(path) == 0)
+    if (!abstract && unixWhatIsThere(path) == 0)
     {
         return errorArray(context, "no such file", "ENOENT", ENOENT, "", "SOCKET");
     }
@@ -14755,6 +14918,7 @@ RexxMethod2(RexxArrayObject, unix_connect, CSTRING, path, double, timeout)
     }
     Sock *s = new Sock(fd);
     s->unixTarget = path;
+    s->unixTargetAbstract = abstract != 0;
     return unixStep(context, s, timeout);
 }
 
@@ -14772,22 +14936,29 @@ RexxMethod1(RexxObjectPtr, unix_drop, POINTER, p)
     return NULLOBJECT;
 }
 
-// nUnixListen(path, replace, backlog): "OK" and a Pointer, for
+// nUnixListen(path, abstract, replace, backlog): "OK" and a Pointer, for
 // TCPServerSocket's init to adopt; or an error. A file at path that is a
 // socket's: replaced if replace, else EADDRINUSE; anything else, EEXIST.
-RexxMethod3(RexxArrayObject, unix_listen, CSTRING, path, logical_t, replace, int, backlog)
+// An abstract name has no file: one in use is EADDRINUSE, replace or not.
+RexxMethod4(RexxArrayObject, unix_listen, CSTRING, path, logical_t, abstract, logical_t, replace, int, backlog)
 {
+#ifndef UNIX_ABSTRACT
+    if (abstract)
+    {
+        return unixNoAbstract(context);
+    }
+#endif
     UnixAddr a;
     socklen_type len = 0;
-    if (!unixAddress(path, a, len))
+    if (!unixAddress(path, abstract != 0, a, len))
     {
-        return unixTooLong(context);
+        return unixTooLong(context, abstract != 0);
     }
     if (backlog <= 0)
     {
         backlog = SOMAXCONN;
     }
-    int there = unixWhatIsThere(path);
+    int there = abstract ? 0 : unixWhatIsThere(path);
     if (there == 2)
     {
         return errorArray(context, "file exists and is not a socket", "EEXIST", EEXIST, "", "SOCKET");
@@ -14820,12 +14991,805 @@ RexxMethod3(RexxArrayObject, unix_listen, CSTRING, path, logical_t, replace, int
         return errorResult(context, err);
     }
     Sock *s = new Sock(fd);
-    std::string full = unixFullPath(path);
-    if (unixFileId(full, s->unixDev, s->unixIno))
+    std::string full = abstract ? "" : unixFullPath(path);
+    if (!abstract && unixFileId(full, s->unixDev, s->unixIno))
     {
         s->unixPath = full;
     }
     return statusResult(context, "OK", context->NewPointer(s));
+}
+
+/*----------------------------------------------------------------------------*/
+/* Pairs and datagrams (P16's rest)                                           */
+/*                                                                            */
+/* UnixSocket~pair: two UnixSockets connected to each other, without a path   */
+/* (socketpair). Winsock has no socketpair: there the pair is made as Python  */
+/* makes its own, from a connection, here over a listener of AF_UNIX on a     */
+/* path in the temporary directory, removed as soon as the two ends are       */
+/* connected. UnixDatagramSocket: a datagram socket of AF_UNIX (SOCK_DGRAM),  */
+/* on a path, an abstract name (Linux) or none; Windows' AF_UNIX has no       */
+/* datagrams (48.3). Its receive is UDPSocket's (udpReceive); send waits, a   */
+/* slice at a time, while the receiver's queue is full (Linux EAGAIN, the     */
+/* BSDs and macOS ENOBUFS): a datagram of AF_UNIX is not lost on the way.     */
+/*----------------------------------------------------------------------------*/
+
+static const char *const UNIX_DGRAM_NOT_HERE = "Unix datagram sockets are not supported on this system";
+
+// The socket of AF_UNIX for datagrams, or an error result.
+static RexxArrayObject unixDatagramSocket(RexxMethodContext *context, sock_t &fd)
+{
+    fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (fd == BAD_SOCKET)
+    {
+        int e = lastError();
+#ifdef _WIN32
+        if (e == WSAEAFNOSUPPORT || e == WSAEPROTONOSUPPORT || e == WSAESOCKTNOSUPPORT || e == WSAEPROTOTYPE ||
+            e == WSAEINVAL)
+        {
+            return errorArray(context, UNIX_DGRAM_NOT_HERE, "ESOCKTNOSUPPORT", e, systemText(e), "SOCKET");
+        }
+#else
+        if (e == EAFNOSUPPORT || e == EPROTONOSUPPORT || e == EPROTOTYPE)
+        {
+            return errorArray(context, UNIX_DGRAM_NOT_HERE, "ESOCKTNOSUPPORT", e, systemText(e), "SOCKET");
+        }
+#endif
+        return errorResult(context, e);
+    }
+    prepareSocket(fd);
+    setBlocking(fd, false);
+    return NULLOBJECT;
+}
+
+// A Sock for one end of a pair, or of a datagram socket.
+static Sock *unixEnd(sock_t fd, bool dgram, bool connected)
+{
+    Sock *s = new Sock(fd);
+    s->unixDgram = dgram;
+    s->connected = connected;
+    return s;
+}
+
+#ifdef _WIN32
+// Whether the end Windows' pair accepted (b) is the one it connected (a):
+// b's peer is this process (SIO_AF_UNIX_GETPEERPID), and 16 random bytes
+// written on a arrive on b. a and b are blocking here.
+static bool pairIsOurs(sock_t a, sock_t b, std::random_device &rd)
+{
+    ULONG pid = 0;
+    DWORD bytes = 0;
+    if (WSAIoctl(b, SIO_AF_UNIX_GETPEERPID, nullptr, 0, &pid, sizeof(pid), &bytes, nullptr, nullptr) != 0
+        || pid != (ULONG)GetCurrentProcessId())
+    {
+        return false;
+    }
+    unsigned token[4] = {(unsigned)rd(), (unsigned)rd(), (unsigned)rd(), (unsigned)rd()};
+    if (send(a, (const char *)token, (int)sizeof(token), 0) != (int)sizeof(token))
+    {
+        return false;
+    }
+    DWORD ms = 5000;                   // ours is already there: never long
+    setsockopt(b, SOL_SOCKET, SO_RCVTIMEO, (const char *)&ms, sizeof(ms));
+    unsigned got[4] = {0, 0, 0, 0};
+    int have = 0;
+    while (have < (int)sizeof(got))
+    {
+        int r = recv(b, (char *)got + have, (int)sizeof(got) - have, 0);
+        if (r <= 0)
+        {
+            return false;
+        }
+        have += r;
+    }
+    ms = 0;
+    setsockopt(b, SOL_SOCKET, SO_RCVTIMEO, (const char *)&ms, sizeof(ms));
+    return memcmp(token, got, sizeof(token)) == 0;
+}
+#endif
+
+// nPair(kind): "OK" and two Pointers, for the class's init to adopt; or an
+// error. kind "STREAM" (UnixSocket) or "DGRAM" (UnixDatagramSocket).
+RexxMethod1(RexxArrayObject, unix_pair, CSTRING, kind)
+{
+    bool dgram = strcmp(kind, "DGRAM") == 0;
+    sock_t fds[2] = {BAD_SOCKET, BAD_SOCKET};
+#ifdef _WIN32
+    if (dgram)
+    {
+        return errorArray(context, UNIX_DGRAM_NOT_HERE, "ESOCKTNOSUPPORT", WSAESOCKTNOSUPPORT, "", "SOCKET");
+    }
+    char dir[MAX_PATH + 1];
+    DWORD n = GetTempPathA(sizeof(dir), dir);
+    if (n == 0 || n >= sizeof(dir))
+    {
+        return errorResult(context, (int)GetLastError());
+    }
+    // A connection over a path of our own, made and removed at once. Another
+    // process that reaches the path between listen and our connect could be
+    // the one accepted (CPython's CVE-2024-3219): the accepted end must be
+    // ours, by its peer's process id and a random token sent across, else
+    // both are closed and it is tried again on another path (Rony,
+    // 11/12/2026).
+    std::random_device rd;
+    int e = 0;
+    bool made = false;
+    for (int tries = 0; tries < 8 && !made; tries++)
+    {
+        char name[64];
+        snprintf(name, sizeof(name), "oosockets-%lu-%08x%08x.sock", (unsigned long)GetCurrentProcessId(),
+                 (unsigned)rd(), (unsigned)rd());
+        std::string path = std::string(dir, n) + name;
+        UnixAddr a;
+        socklen_type len = 0;
+        if (!unixAddress(path, false, a, len))
+        {
+            return unixTooLong(context, false);
+        }
+        sock_t listener;
+        RexxArrayObject bad = unixSocket(context, listener);
+        if (bad != NULLOBJECT)
+        {
+            return bad;
+        }
+        setBlocking(listener, true);
+        e = 0;
+        fds[0] = fds[1] = BAD_SOCKET;
+        if (bind(listener, (struct sockaddr *)&a, len) != 0 || listen(listener, 1) != 0)
+        {
+            e = lastError();
+        }
+        // The tests (OOSOCKETS_TEST_PAIR_DELAY, ms): a first try that waits
+        // here, so that another process can connect first.
+        int pairDelay = tries == 0 && e == 0 ? testMs("OOSOCKETS_TEST_PAIR_DELAY") : 0;
+        if (pairDelay > 0)
+        {
+            Sleep((DWORD)pairDelay);
+        }
+        if (e == 0)
+        {
+            fds[0] = socket(AF_UNIX, SOCK_STREAM, 0);
+            if (fds[0] == BAD_SOCKET || connect(fds[0], (struct sockaddr *)&a, len) != 0)
+            {
+                e = lastError();
+            }
+        }
+        if (e == 0)
+        {
+            fds[1] = accept(listener, nullptr, nullptr);
+            if (fds[1] == BAD_SOCKET)
+            {
+                e = lastError();
+            }
+        }
+        closesock(listener);
+        DeleteFileA(path.c_str());
+        if (e == 0)
+        {
+            made = pairIsOurs(fds[0], fds[1], rd);
+        }
+        if (!made)
+        {
+            for (sock_t &fd : fds)
+            {
+                if (fd != BAD_SOCKET)
+                {
+                    closesock(fd);
+                    fd = BAD_SOCKET;
+                }
+            }
+            if (e != 0)
+            {
+                break;                 // an error of the system: not tried again
+            }
+        }
+    }
+    if (!made)
+    {
+        return errorResult(context, e != 0 ? e : WSAECONNREFUSED);
+    }
+#else
+    if (socketpair(AF_UNIX, dgram ? SOCK_DGRAM : SOCK_STREAM, 0, fds) != 0)
+    {
+        return errorResult(context, errno);
+    }
+#endif
+    RexxArrayObject r = context->NewArray(3);
+    context->ArrayAppendString(r, "OK", 2);
+    for (sock_t fd : fds)
+    {
+        prepareSocket(fd);
+        setBlocking(fd, false);
+        Sock *end = unixEnd(fd, dgram, dgram);
+        end->pairMade = true;
+#ifdef _WIN32
+        end->pairPid = (long long)GetCurrentProcessId();
+#else
+        end->pairPid = (long long)getpid();
+        end->pairUid = (unsigned long long)geteuid();
+#endif
+        context->ArrayAppend(r, context->NewPointer(end));
+    }
+    return r;
+}
+
+// Whether a file or name is to be bound to: the checks of unix_listen, for
+// path ("" none). NULLOBJECT when it can be.
+static RexxArrayObject unixBindable(RexxMethodContext *context, const char *path, bool abstract, bool replace)
+{
+    if (abstract || path[0] == '\0')
+    {
+        return NULLOBJECT;
+    }
+    int there = unixWhatIsThere(path);
+    if (there == 2)
+    {
+        return errorArray(context, "file exists and is not a socket", "EEXIST", EEXIST, "", "SOCKET");
+    }
+    if (there == 1)
+    {
+        if (!replace)
+        {
+#ifdef _WIN32
+            return errorResult(context, WSAEADDRINUSE);
+#else
+            return errorResult(context, EADDRINUSE);
+#endif
+        }
+        unixRemove(path);
+    }
+    return NULLOBJECT;
+}
+
+// A Unix datagram socket without a path given: bound to a name of the
+// system's choice (see unix_dgram_open). "OK" and a Pointer, or an error
+// (the socket closed).
+static RexxArrayObject unixAutoName(RexxMethodContext *context, sock_t fd)
+{
+#ifdef UNIX_ABSTRACT
+    struct sockaddr_un un;
+    memset(&un, 0, sizeof(un));
+    un.sun_family = AF_UNIX;
+    if (bind(fd, (struct sockaddr *)&un, (socklen_type)sizeof(sa_family_t)) != 0)   // autobind
+    {
+        int err = lastError();
+        closesock(fd);
+        return errorResult(context, err);
+    }
+    return statusResult(context, "OK", context->NewPointer(unixEnd(fd, true, false)));
+#elif defined(_WIN32)
+    closesock(fd);                     // no Unix datagrams on Windows: not reached
+    return errorResult(context, WSAESOCKTNOSUPPORT);
+#else
+    const char *tmp = getenv("TMPDIR");
+    std::string dir = tmp != nullptr && tmp[0] != '\0' ? tmp : "/tmp";
+    if (dir[dir.size() - 1] != '/')
+    {
+        dir += '/';
+    }
+    std::random_device rd;
+    int err = 0;
+    for (int tries = 0; tries < 16; tries++)
+    {
+        char name[64];
+        snprintf(name, sizeof(name), "oosockets-%ld-%08x.sock", (long)getpid(), (unsigned)rd());
+        std::string path = dir + name;
+        UnixAddr a;
+        socklen_type len = 0;
+        if (!unixAddress(path, false, a, len))
+        {
+            closesock(fd);
+            return unixTooLong(context, false);
+        }
+        if (bind(fd, (struct sockaddr *)&a, len) == 0)
+        {
+            Sock *s = unixEnd(fd, true, false);
+            if (unixFileId(path, s->unixDev, s->unixIno))
+            {
+                s->unixPath = path;
+            }
+            return statusResult(context, "OK", context->NewPointer(s));
+        }
+        err = lastError();
+        if (err != EADDRINUSE)
+        {
+            break;
+        }
+    }
+    closesock(fd);
+    return errorResult(context, err);
+#endif
+}
+
+// nUnixOpen(path, abstract, replace): a UnixDatagramSocket's socket, bound
+// to path (or the abstract name), or to nothing if path is "": "OK" and a
+// Pointer, for UDPSocket's init to adopt; or an error. Its file is removed
+// when it is closed, as a UnixServerSocket's.
+RexxMethod3(RexxArrayObject, unix_dgram_open, CSTRING, path, logical_t, abstract, logical_t, replace)
+{
+#ifndef UNIX_ABSTRACT
+    if (abstract)
+    {
+        return unixNoAbstract(context);
+    }
+#endif
+    UnixAddr a;
+    socklen_type len = 0;
+    bool bound = path[0] != '\0';
+    if (bound && !unixAddress(path, abstract != 0, a, len))
+    {
+        return unixTooLong(context, abstract != 0);
+    }
+    sock_t fd;
+    RexxArrayObject bad = unixDatagramSocket(context, fd);
+    if (bad != NULLOBJECT)
+    {
+        return bad;
+    }
+    if (!bound)
+    {
+        // No path: a name of the system's choice, so that what it sends can
+        // be answered on every system (Rony, 11/12/2026): Linux's autobind
+        // (an abstract name, five hexadecimal digits), elsewhere a path in
+        // the temporary directory, removed when it is closed.
+        return unixAutoName(context, fd);
+    }
+    bad = unixBindable(context, path, abstract != 0, replace != 0);
+    if (bad != NULLOBJECT)
+    {
+        closesock(fd);
+        return bad;
+    }
+    if (bound && bind(fd, (struct sockaddr *)&a, len) != 0)
+    {
+        int err = lastError();
+        closesock(fd);
+        return errorResult(context, err);
+    }
+    Sock *s = unixEnd(fd, true, false);
+    if (bound && !abstract)
+    {
+        std::string full = unixFullPath(path);
+        if (unixFileId(full, s->unixDev, s->unixIno))
+        {
+            s->unixPath = full;
+        }
+    }
+    return statusResult(context, "OK", context->NewPointer(s));
+}
+
+// What a datagram to a path that is not there says on every system.
+static RexxArrayObject unixNoFile(RexxMethodContext *context)
+{
+    return errorArray(context, "no such file", "ENOENT", ENOENT, "", "SOCKET");
+}
+
+// nUnixSend(data, path, abstract, timeout): one datagram to path (to the
+// connected peer if path is ""): "OK"; "AGAIN" and the seconds left, while
+// the receiver's queue is full (called again then, for HALT); "TIMEOUT"; or
+// an error. timeout < 0: as long as it takes.
+RexxMethod5(RexxArrayObject, unix_dgram_send, CSELF, cself, RexxStringObject, data, CSTRING, path,
+            logical_t, abstract, double, timeout)
+{
+    Sock *s = (Sock *)cself;
+    if (s == nullptr || s->fd == BAD_SOCKET || s->closing)
+    {
+        return closedResult(context);
+    }
+#ifndef UNIX_ABSTRACT
+    if (abstract)
+    {
+        return unixNoAbstract(context);
+    }
+#endif
+    const char *p = context->StringData(data);
+    size_t size = context->StringLength(data);
+    UnixAddr a;
+    socklen_type len = 0;
+    bool to = path[0] != '\0';
+    if (to && !unixAddress(path, abstract != 0, a, len))
+    {
+        return unixTooLong(context, abstract != 0);
+    }
+    bool hasDeadline = timeout >= 0;
+    Clock::time_point deadline = deadlineFrom(hasDeadline ? timeout : 0);
+    Clock::time_point sliceEnd = Clock::now() + std::chrono::milliseconds(SLICE_MS);
+    for (;;)
+    {
+        long n = to ? (long)sendto(s->fd, p, (int)size, SEND_FLAGS, (struct sockaddr *)&a, len)
+                    : (long)send(s->fd, p, (int)size, SEND_FLAGS);
+        if (n >= 0)
+        {
+            return statusResult(context, "OK");
+        }
+        int e = lastError();
+        if (interrupted(e))
+        {
+            continue;
+        }
+#ifdef _WIN32
+        if (wouldBlock(e) || e == WSAENOBUFS)
+#else
+        if (wouldBlock(e) || e == ENOBUFS)
+#endif
+        {
+            // The receiver's queue is full: it empties as the receiver reads.
+            if (s->closing)
+            {
+                return closedResult(context);
+            }
+            if (hasDeadline && Clock::now() >= deadline)
+            {
+                return statusResult(context, "TIMEOUT");
+            }
+            if (Clock::now() >= sliceEnd)
+            {
+                return statusResult(context, "AGAIN", context->DoubleToObject(secondsLeft(hasDeadline, deadline)));
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            continue;
+        }
+        if (to && !abstract && unixWhatIsThere(path) == 0)
+        {
+            return unixNoFile(context);
+        }
+        return errorResult(context, e);
+    }
+}
+
+// nUnixConnect(path, abstract): from now on its datagrams go to path, and
+// only path's are received.
+RexxMethod3(RexxArrayObject, unix_dgram_connect, CSELF, cself, CSTRING, path, logical_t, abstract)
+{
+    Sock *s = (Sock *)cself;
+    if (s == nullptr || s->fd == BAD_SOCKET)
+    {
+        return closedResult(context);
+    }
+#ifndef UNIX_ABSTRACT
+    if (abstract)
+    {
+        return unixNoAbstract(context);
+    }
+#endif
+    UnixAddr a;
+    socklen_type len = 0;
+    if (!unixAddress(path, abstract != 0, a, len))
+    {
+        return unixTooLong(context, abstract != 0);
+    }
+    if (connect(s->fd, (struct sockaddr *)&a, len) != 0)
+    {
+        int e = lastError();
+        if (!abstract && unixWhatIsThere(path) == 0)
+        {
+            return unixNoFile(context);
+        }
+        return errorResult(context, e);
+    }
+    s->connected = true;
+    return statusResult(context, "OK");
+}
+
+// nUnixDisconnect: undoes nUnixConnect. Linux takes AF_UNSPEC; the BSDs
+// and macOS disconnect first and then refuse the address (EAFNOSUPPORT,
+// EINVAL): disconnected all the same, if the socket has no peer any more.
+RexxMethod1(RexxArrayObject, unix_dgram_disconnect, CSELF, cself)
+{
+    Sock *s = (Sock *)cself;
+    if (s == nullptr || s->fd == BAD_SOCKET)
+    {
+        return closedResult(context);
+    }
+    struct sockaddr sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_family = AF_UNSPEC;
+    if (connect(s->fd, &sa, sizeof(sa)) != 0)
+    {
+        int e = lastError();
+        struct sockaddr_storage peer;
+        socklen_type peerLen = sizeof(peer);
+        if (getpeername(s->fd, (struct sockaddr *)&peer, &peerLen) == 0)
+        {
+            return errorResult(context, e);
+        }
+    }
+    s->connected = false;
+    return statusResult(context, "OK");
+}
+
+/*----------------------------------------------------------------------------*/
+/* The peer's credentials (P16's rest)                                        */
+/*                                                                            */
+/* Of a connected UnixSocket: the peer's process (its id) and its user, as    */
+/* the system tells them, from the time of the connection: Linux and OpenBSD  */
+/* SO_PEERCRED; macOS getpeereid and LOCAL_PEERPID; FreeBSD and DragonFly     */
+/* LOCAL_PEERCRED (the process from FreeBSD 13 on); NetBSD LOCAL_PEEREID;     */
+/* Solaris and illumos getpeerucred; Windows SIO_AF_UNIX_GETPEERPID, and the  */
+/* user of that process (its token: a peer of another user may refuse it).    */
+/* A user's id is a number (uid) on Unix, a SID ("S-1-5-21-...") on Windows;  */
+/* its name the account's ("josep"; Windows "DOMAIN\josep"), or, on Unix, the */
+/* number where the system has no account of that id (as ls -l shows it).     */
+/*----------------------------------------------------------------------------*/
+
+struct PeerCred
+{
+    long long pid = -1;                // -1: the system does not say
+    bool hasUid = false;
+    unsigned long long uid = 0;        // Unix
+    std::string sid;                   // Windows
+    std::string name;
+    int userErr = 0;                   // Windows: why the user is not known
+    bool ended = false;                // Windows: the peer's process has ended
+};
+
+static RexxArrayObject peerNotHere(RexxMethodContext *context, const char *what)
+{
+#ifdef _WIN32
+    int e = WSAEOPNOTSUPP;
+#else
+    int e = EOPNOTSUPP;
+#endif
+    return errorArray(context, std::string("the peer's ") + what + " is not known on this system", "EOPNOTSUPP", e,
+                      "", "SOCKET");
+}
+
+// 0, or the system's error. The user's name only if wantName. since
+// (Windows): when the socket was made; 0, not checked.
+static int peerCredentials(sock_t fd, PeerCred &c, bool wantName, unsigned long long since = 0)
+{
+#if defined(_WIN32)
+    DWORD pid = 0, bytes = 0;
+    if (WSAIoctl(fd, SIO_AF_UNIX_GETPEERPID, nullptr, 0, &pid, sizeof(pid), &bytes, nullptr, nullptr) != 0)
+    {
+        return lastError();
+    }
+    c.pid = (long long)pid;
+    // Windows tells the process, not its user: the user is that process's,
+    // read now. It must still be the same process: running, and made before
+    // the socket (else the id has gone to another process: Rony, 11/12/2026).
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (process == nullptr && GetLastError() == ERROR_INVALID_PARAMETER)
+    {
+        c.ended = true;                // no process of that id
+        return 0;
+    }
+    if (process != nullptr)
+    {
+        DWORD code = 0;
+        FILETIME created, exited, kernel, user;
+        if (GetExitCodeProcess(process, &code) && code != STILL_ACTIVE)
+        {
+            c.ended = true;
+        }
+        else if (since != 0 && GetProcessTimes(process, &created, &exited, &kernel, &user))
+        {
+            unsigned long long at = ((unsigned long long)created.dwHighDateTime << 32) | created.dwLowDateTime;
+            c.ended = at > since;
+        }
+        if (c.ended)
+        {
+            CloseHandle(process);
+            return 0;
+        }
+    }
+    HANDLE token = nullptr;
+    if (process == nullptr || !OpenProcessToken(process, TOKEN_QUERY, &token))
+    {
+        c.userErr = (int)GetLastError();
+        if (process != nullptr)
+        {
+            CloseHandle(process);
+        }
+        return 0;
+    }
+    std::vector<char> info(256);
+    DWORD need = 0;
+    if (!GetTokenInformation(token, TokenUser, info.data(), (DWORD)info.size(), &need))
+    {
+        info.resize(need);
+        if (need == 0 || !GetTokenInformation(token, TokenUser, info.data(), (DWORD)info.size(), &need))
+        {
+            c.userErr = (int)GetLastError();
+            CloseHandle(token);
+            CloseHandle(process);
+            return 0;
+        }
+    }
+    PSID sid = ((TOKEN_USER *)info.data())->User.Sid;
+    char *text = nullptr;
+    if (ConvertSidToStringSidA(sid, &text))
+    {
+        c.sid = text;
+        LocalFree(text);
+    }
+    if (wantName)
+    {
+        char name[256], domain[256];
+        DWORD nameLen = sizeof(name), domainLen = sizeof(domain);
+        SID_NAME_USE use;
+        if (LookupAccountSidA(nullptr, sid, name, &nameLen, domain, &domainLen, &use))
+        {
+            c.name = domainLen > 0 ? std::string(domain) + "\\" + name : std::string(name);
+        }
+        else
+        {
+            c.name = c.sid;            // an account Windows cannot name: its SID
+        }
+    }
+    CloseHandle(token);
+    CloseHandle(process);
+    return 0;
+#else
+#if defined(__linux__) || defined(__OpenBSD__)
+  #if defined(__OpenBSD__)
+    struct sockpeercred u;
+  #else
+    struct ucred u;
+  #endif
+    socklen_t len = sizeof(u);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &u, &len) != 0)
+    {
+        return errno;
+    }
+    c.pid = (long long)u.pid;
+    c.hasUid = true;
+    c.uid = (unsigned long long)u.uid;
+#elif defined(__APPLE__)
+    uid_t uid;
+    gid_t gid;
+    if (getpeereid(fd, &uid, &gid) != 0)
+    {
+        return errno;
+    }
+    c.hasUid = true;
+    c.uid = (unsigned long long)uid;
+    pid_t pid = 0;
+    socklen_t len = sizeof(pid);
+    if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &len) == 0)
+    {
+        c.pid = (long long)pid;
+    }
+#elif defined(__FreeBSD__) || defined(__DragonFly__)
+    struct xucred x;
+    memset(&x, 0, sizeof(x));
+    socklen_t len = sizeof(x);
+    if (getsockopt(fd, 0, LOCAL_PEERCRED, &x, &len) != 0)
+    {
+        return errno;
+    }
+    c.hasUid = true;
+    c.uid = (unsigned long long)x.cr_uid;
+  #if defined(__FreeBSD_version) && __FreeBSD_version >= 1300000
+    c.pid = (long long)x.cr_pid;       // a member of a union since FreeBSD 13
+  #endif
+#elif defined(__NetBSD__)
+    struct unpcbid u;
+    socklen_t len = sizeof(u);
+    if (getsockopt(fd, 0, LOCAL_PEEREID, &u, &len) != 0)
+    {
+        return errno;
+    }
+    c.pid = (long long)u.unp_pid;
+    c.hasUid = true;
+    c.uid = (unsigned long long)u.unp_euid;
+#elif defined(__sun)
+    ucred_t *uc = nullptr;
+    if (getpeerucred(fd, &uc) != 0)
+    {
+        return errno;
+    }
+    c.pid = (long long)ucred_getpid(uc);
+    uid_t uid = ucred_geteuid(uc);
+    if (uid != (uid_t)-1)
+    {
+        c.hasUid = true;
+        c.uid = (unsigned long long)uid;
+    }
+    ucred_free(uc);
+#else
+    uid_t uid;
+    gid_t gid;
+    if (getpeereid(fd, &uid, &gid) != 0)
+    {
+        return errno;
+    }
+    c.hasUid = true;
+    c.uid = (unsigned long long)uid;
+#endif
+    if (wantName && c.hasUid)
+    {
+        struct passwd pw, *found = nullptr;
+        std::vector<char> buf(16384);
+        if (getpwuid_r((uid_t)c.uid, &pw, buf.data(), buf.size(), &found) == 0 && found != nullptr &&
+            found->pw_name != nullptr)
+        {
+            c.name = found->pw_name;
+        }
+        else
+        {
+            c.name = std::to_string(c.uid);
+        }
+    }
+    return 0;
+#endif
+}
+
+// nPeer(what): "OK" and the peer's process id ("P"), its user's id ("I")
+// or name ("U"); or an error.
+RexxMethod2(RexxArrayObject, unix_peer, CSELF, cself, CSTRING, what)
+{
+    Sock *s = (Sock *)cself;
+    if (s == nullptr || s->fd == BAD_SOCKET)
+    {
+        return closedResult(context);
+    }
+    PeerCred c;
+#ifdef _WIN32
+    int e = peerCredentials(s->fd, c, what[0] == 'U', s->madeAt);
+#else
+    int e = peerCredentials(s->fd, c, what[0] == 'U');
+#endif
+#ifndef _WIN32
+    if (s->pairMade && (e != 0 || c.pid < 0 || !c.hasUid))
+    {
+        // the system does not say for a pair: its maker
+        e = 0;
+        c.pid = s->pairPid;
+        c.hasUid = true;
+        c.uid = s->pairUid;
+        if (what[0] == 'U')
+        {
+            struct passwd pw, *found = nullptr;
+            std::vector<char> buf(16384);
+            if (getpwuid_r((uid_t)c.uid, &pw, buf.data(), buf.size(), &found) == 0 && found != nullptr &&
+                found->pw_name != nullptr)
+            {
+                c.name = found->pw_name;
+            }
+            else
+            {
+                c.name = std::to_string(c.uid);
+            }
+        }
+    }
+#endif
+    if (e != 0)
+    {
+        return errorResult(context, e);
+    }
+    std::string value;
+    if (what[0] == 'P')
+    {
+        if (c.pid < 0)
+        {
+            return peerNotHere(context, "process");
+        }
+        value = std::to_string(c.pid);
+    }
+    else
+    {
+#ifdef _WIN32
+        if (c.ended)
+        {
+            return errorArray(context, "the peer's process has ended", "ESRCH", ERROR_INVALID_PARAMETER,
+                              "", "SOCKET");
+        }
+        if (c.sid.empty())
+        {
+            int err = c.userErr != 0 ? c.userErr : ERROR_ACCESS_DENIED;
+            std::string text = "the peer's user is not known: " + systemText(err);
+            return errorArray(context, text, "EACCES", err, systemText(err), "SOCKET");
+        }
+        value = what[0] == 'I' ? c.sid : c.name;
+#else
+        if (!c.hasUid)
+        {
+            return peerNotHere(context, "user");
+        }
+        value = what[0] == 'I' ? std::to_string(c.uid) : c.name;
+#endif
+    }
+    return statusResult(context, "OK", context->String(value.c_str(), value.size()));
 }
 
 // nAdopt(pointer): a TCPServerSocket's CSELF that nUnixListen made.
@@ -14863,6 +15827,12 @@ static RexxMethodEntry oosockets_methods[] =
     REXX_METHOD(unix_connect_more, unix_connect_more),
     REXX_METHOD(unix_drop,       unix_drop),
     REXX_METHOD(unix_listen,     unix_listen),
+    REXX_METHOD(unix_peer,       unix_peer),
+    REXX_METHOD(unix_pair,       unix_pair),
+    REXX_METHOD(unix_dgram_open, unix_dgram_open),
+    REXX_METHOD(unix_dgram_send, unix_dgram_send),
+    REXX_METHOD(unix_dgram_connect, unix_dgram_connect),
+    REXX_METHOD(unix_dgram_disconnect, unix_dgram_disconnect),
     REXX_METHOD(server_adopt,    server_adopt),
     REXX_METHOD(sock_adopt_handle, sock_adopt_handle),
     REXX_METHOD(sock_handles,    sock_handles),

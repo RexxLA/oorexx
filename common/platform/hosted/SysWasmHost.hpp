@@ -39,6 +39,8 @@
 
 // orxWasmCommandRun(): the host has no processes
 #define WASM_CMD_NO_PROCESSES  (-100000)
+// orxWasmCommandRun(): the command could not be started (not found)
+#define WASM_CMD_NOT_STARTED   (-100001)
 
 extern "C"
 {
@@ -53,8 +55,10 @@ extern "C"
  * @param inputLength Its length.
  * @param flags  WASM_CMD_* flags.
  *
- * @return The exit status (>= 0), -signal if a signal ended it, 127 if the
- *         command could not be started, or WASM_CMD_NO_PROCESSES.
+ * @return The exit status (>= 0), -signal if a signal ended it,
+ *         WASM_CMD_NOT_STARTED if the command could not be started (127
+ *         is taken as that too, as before, on a host with a Unix shell),
+ *         or WASM_CMD_NO_PROCESSES.
  */
 int orxWasmCommandRun(char **argv, char **envp, const char *cwd,
                       const char *input, int inputLength, int flags) __attribute__((weak));
@@ -94,6 +98,20 @@ void orxWasmRealtime(long long *seconds, long long *nanoseconds) __attribute__((
  * does not fit, -1 if the C library's realpath() is the one to use.
  */
 int orxWasmRealPath(const char *name, char *buf, int size) __attribute__((weak));
+/**
+ * A host whose file names are its own (SysFileSystemHosted.hpp): whether an
+ * existing file is hidden (Windows: its hidden attribute).  1 hidden, 0 not
+ * hidden, -1 the host cannot tell (NULL, or -1: not hidden).
+ */
+int orxWasmFileHidden(const char *name) __attribute__((weak));
+/**
+ * A host whose file names are its own: the last name of an existing file as
+ * the file system stores it, when its directory does not list it as it is
+ * written (Windows: the long name of an 8.3 name, "Program Files" for PROGRA~1).
+ * 1 and that name, without its directory, in buf; 0 if the host cannot tell
+ * or it does not fit (NULL: the name as it is written).
+ */
+int orxWasmStoredName(const char *name, char *buf, int size) __attribute__((weak));
 // 1 if the names of the host's environment variables are case-insensitive
 // (the environment then has them in upper case)
 int orxWasmEnvironmentCaseless() __attribute__((weak));
