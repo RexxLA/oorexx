@@ -57,6 +57,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 
 extern "C" {
 
@@ -79,6 +80,7 @@ typedef struct x509_store_st X509_STORE;
 typedef struct x509_store_ctx_st X509_STORE_CTX;
 typedef struct X509_VERIFY_PARAM_st X509_VERIFY_PARAM;
 struct stack_st_X509;                           // STACK_OF(X509)
+typedef struct ocsp_basic_response_st OCSP_BASICRESP;
 typedef int pem_password_cb(char *buf, int size, int rwflag, void *userdata);
 typedef int (*SSL_verify_cb)(int preverify_ok, X509_STORE_CTX *x509_ctx);
 typedef void CRYPTO_EX_new(void *parent, void *ptr, CRYPTO_EX_DATA *ad, int idx, long argl, void *argp);
@@ -108,6 +110,7 @@ void BIO_set_flags(BIO *b, int flags);
 void BIO_set_init(BIO *a, int init);
 int BIO_test_flags(const BIO *b, int flags);
 void CRYPTO_free(void *ptr, const char *file, int line);
+void *CRYPTO_malloc(size_t num, const char *file, int line);
 int CRYPTO_get_ex_new_index(int class_index, long argl, void *argp, CRYPTO_EX_new *new_func,
                             CRYPTO_EX_dup *dup_func, CRYPTO_EX_free *free_func);
 int CRYPTO_memcmp(const void *in_a, const void *in_b, size_t len);
@@ -211,6 +214,35 @@ int i2d_X509(const X509 *a, unsigned char **out);
 // (X509_NAME is struct X509_name_st; said so, since Windows' wincrypt.h has
 // a macro of that name)
 int i2d_X509_NAME(const struct X509_name_st *a, unsigned char **out);
+// Revocation lists (revocation, step 1). (X509_CRL is struct X509_crl_st.)
+struct stack_st_X509 *X509_STORE_CTX_get0_chain(const X509_STORE_CTX *ctx);
+int X509_verify_cert(X509_STORE_CTX *ctx);
+int X509_verify(X509 *a, EVP_PKEY *r);
+EVP_PKEY *X509_get0_pubkey(const X509 *x);
+struct X509_crl_st *d2i_X509_CRL(struct X509_crl_st **a, const unsigned char **in, long len);
+void X509_CRL_free(struct X509_crl_st *a);
+int X509_CRL_verify(struct X509_crl_st *a, EVP_PKEY *r);
+// OCSP responses (revocation, step 2: stapling).
+const EVP_MD *EVP_sha1(void);
+const EVP_MD *EVP_sha384(void);
+const EVP_MD *EVP_sha512(void);
+OPENSSL_STACK *OPENSSL_sk_new_null(void);
+int OPENSSL_sk_push(OPENSSL_STACK *st, const void *data);
+void OPENSSL_sk_pop_free(OPENSSL_STACK *st, void (*func)(void *));
+OCSP_BASICRESP *d2i_OCSP_BASICRESP(OCSP_BASICRESP **a, const unsigned char **in, long len);
+void OCSP_BASICRESP_free(OCSP_BASICRESP *a);
+// Missing intermediates fetched (revocation, step 3).
+void X509_STORE_CTX_set0_untrusted(X509_STORE_CTX *ctx, struct stack_st_X509 *sk);
+int X509_STORE_CTX_get_error(const X509_STORE_CTX *ctx);
+X509 *X509_STORE_CTX_get_current_cert(const X509_STORE_CTX *ctx);
+// The tests' OOSOCKETS_TEST_VERIFY_TIME.
+void X509_VERIFY_PARAM_set_time(X509_VERIFY_PARAM *param, time_t t);
+int OCSP_basic_verify(OCSP_BASICRESP *bs, struct stack_st_X509 *certs, X509_STORE *st, unsigned long flags);
+// (OCSP_RESPONSE is struct ocsp_response_st; said so, since Windows' wincrypt.h
+// has a macro of that name)
+struct ocsp_response_st *d2i_OCSP_RESPONSE(struct ocsp_response_st **a, const unsigned char **in, long len);
+int i2d_OCSP_RESPONSE(const struct ocsp_response_st *a, unsigned char **out);
+void OCSP_RESPONSE_free(struct ocsp_response_st *a);
 
 } // extern "C"
 
@@ -252,6 +284,8 @@ int i2d_X509_NAME(const struct X509_name_st *a, unsigned char **out);
 #define SSL_ERROR_WANT_WRITE                         3
 #define SSL_ERROR_SYSCALL                            5
 #define SSL_ERROR_ZERO_RETURN                        6
+#define SSL_ERROR_WANT_RETRY_VERIFY                  12
+#define SSL_CTRL_SET_RETRY_VERIFY                    136
 #define SSL_MODE_ENABLE_PARTIAL_WRITE                1
 #define SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER          2
 #define SSL_VERIFY_PEER                              1
@@ -262,7 +296,6 @@ int i2d_X509_NAME(const struct X509_name_st *a, unsigned char **out);
 #define TLS1_AD_NO_APPLICATION_PROTOCOL              120
 #define DTLS_CTRL_GET_TIMEOUT                        73
 #define DTLS_CTRL_HANDLE_TIMEOUT                     74
-#define SSL_CTRL_EXTRA_CHAIN_CERT                    14
 #define SSL_CTRL_CHAIN_CERT                          89
 #define SSL_CTRL_MODE                                33
 #define SSL_CTRL_SET_TLSEXT_SERVERNAME_CB            53
@@ -294,6 +327,20 @@ int i2d_X509_NAME(const struct X509_name_st *a, unsigned char **out);
 #define X509_V_ERR_HOSTNAME_MISMATCH                 62
 #define X509_V_ERR_IP_ADDRESS_MISMATCH               64
 #define X509_V_FLAG_PARTIAL_CHAIN                    0x80000
+#define OCSP_NOINTERN                                0x2
+#define OCSP_NOVERIFY                                0x10
+#define TLSEXT_STATUSTYPE_ocsp                       1
+#define SSL_CTRL_SET_TLSEXT_STATUS_REQ_CB            63
+#define SSL_CTRL_SET_TLSEXT_STATUS_REQ_CB_ARG        64
+#define SSL_CTRL_SET_TLSEXT_STATUS_REQ_TYPE          65
+#define SSL_CTRL_GET_TLSEXT_STATUS_REQ_OCSP_RESP     70
+#define SSL_CTRL_SET_TLSEXT_STATUS_REQ_OCSP_RESP     71
+#define SSL_CTRL_GET_TLSEXT_STATUS_REQ_TYPE          127
+// OpenSSL 3.6's, for TLS 1.3's responses for the chain ("multi-stapling"):
+// not in older headers, so not checked (asked for at run time; an older
+// OpenSSL answers 0 to a control it does not know)
+#define OOSOCKETS_SSL_CTRL_GET_TLSEXT_STATUS_REQ_OCSP_RESP_EX 142
+#define OOSOCKETS_SSL_CTRL_SET_TLSEXT_STATUS_REQ_OCSP_RESP_EX 143
 
 // An error code: the system's errors have the top bit, and their errno
 // below it; OpenSSL's, a reason in the low 23 bits.
@@ -307,14 +354,15 @@ int i2d_X509_NAME(const struct X509_name_st *a, unsigned char **out);
     ((int)((((unsigned long)(e)) & ERR_SYSTEM_FLAG) != 0 ? ((unsigned long)(e)) & ERR_SYSTEM_MASK \
                                                          : ((unsigned long)(e)) & ERR_REASON_MASK))
 #define OPENSSL_free(p)            CRYPTO_free((p), __FILE__, __LINE__)
+#define OPENSSL_malloc(n)          CRYPTO_malloc((n), __FILE__, __LINE__)
 #define BIO_clear_retry_flags(b)   BIO_clear_flags((b), BIO_FLAGS_RWS | BIO_FLAGS_SHOULD_RETRY)
 #define BIO_set_retry_read(b)      BIO_set_flags((b), BIO_FLAGS_READ | BIO_FLAGS_SHOULD_RETRY)
 #define BIO_set_retry_write(b)     BIO_set_flags((b), BIO_FLAGS_WRITE | BIO_FLAGS_SHOULD_RETRY)
 #define SSL_CTX_set_mode(ctx, op)  SSL_CTX_ctrl((ctx), SSL_CTRL_MODE, (op), NULL)
 #define SSL_CTX_set_min_proto_version(ctx, version) \
     SSL_CTX_ctrl((ctx), SSL_CTRL_SET_MIN_PROTO_VERSION, (version), NULL)
-#define SSL_CTX_add_extra_chain_cert(ctx, x509) \
-    SSL_CTX_ctrl((ctx), SSL_CTRL_EXTRA_CHAIN_CERT, 0, (char *)(x509))
+#define SSL_CTX_add0_chain_cert(ctx, x509) \
+    SSL_CTX_ctrl((ctx), SSL_CTRL_CHAIN_CERT, 0, (char *)(x509))
 #define SSL_add1_chain_cert(s, x509) \
     SSL_ctrl((s), SSL_CTRL_CHAIN_CERT, 1, (char *)(x509))
 #define SSL_set_tlsext_host_name(s, name) \
@@ -332,6 +380,20 @@ int i2d_X509_NAME(const struct X509_name_st *a, unsigned char **out);
 #define sk_X509_value(sk, idx)     ((X509 *)OPENSSL_sk_value((const OPENSSL_STACK *)(sk), (idx)))
 #define sk_X509_shift(sk)          ((X509 *)OPENSSL_sk_shift((OPENSSL_STACK *)(sk)))
 #define sk_X509_free(sk)           OPENSSL_sk_free((OPENSSL_STACK *)(sk))
+#define SSL_CTX_set_tlsext_status_type(ctx, type) \
+    SSL_CTX_ctrl((ctx), SSL_CTRL_SET_TLSEXT_STATUS_REQ_TYPE, (type), NULL)
+#define SSL_get_tlsext_status_type(s) \
+    SSL_ctrl((s), SSL_CTRL_GET_TLSEXT_STATUS_REQ_TYPE, 0, NULL)
+#define SSL_set_retry_verify(ssl) \
+    (SSL_ctrl(ssl, SSL_CTRL_SET_RETRY_VERIFY, 0, NULL) > 0)
+#define SSL_get_tlsext_status_ocsp_resp(s, arg) \
+    SSL_ctrl((s), SSL_CTRL_GET_TLSEXT_STATUS_REQ_OCSP_RESP, 0, (arg))
+#define SSL_set_tlsext_status_ocsp_resp(s, arg, arglen) \
+    SSL_ctrl((s), SSL_CTRL_SET_TLSEXT_STATUS_REQ_OCSP_RESP, (arglen), (arg))
+#define SSL_CTX_set_tlsext_status_cb(ctx, cb) \
+    SSL_CTX_callback_ctrl((ctx), SSL_CTRL_SET_TLSEXT_STATUS_REQ_CB, (void (*)(void))(cb))
+#define SSL_CTX_set_tlsext_status_arg(ctx, arg) \
+    SSL_CTX_ctrl((ctx), SSL_CTRL_SET_TLSEXT_STATUS_REQ_CB_ARG, 0, (arg))
 #define STACK_OF(type)             struct stack_st_##type
 
 #endif // OOSOCKETS_OSSL_CHECK

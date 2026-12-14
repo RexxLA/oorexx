@@ -605,6 +605,7 @@ set (build_extensions_parser_dir ${build_extensions_dir}/parser)
 set (build_extensions_dateparser_dir ${build_extensions_dir}/dateparser)
 set (build_extensions_rxmath_dir ${build_extensions_dir}/rxmath)
 set (build_extensions_rxregexp_dir ${build_extensions_dir}/rxregexp)
+set (build_extensions_checksum_dir ${build_extensions_dir}/checksum)
 set (build_extensions_rxsock_dir ${build_extensions_dir}/rxsock)
 set (build_extensions_sockets_dir ${build_extensions_dir}/sockets)
 set (build_extensions_orxncurses_dir ${build_extensions_dir}/orxncurses)
@@ -1058,8 +1059,11 @@ if (ORX_WASM)
               ${build_extensions_rxregexp_dir}/dblqueue.cpp
               ${build_extensions_rxregexp_dir}/rxregexp.cpp
               ${build_extensions_rxmath_dir}/rxmath.cpp
+              ${build_extensions_checksum_dir}/rxchecksum.cpp
               ${build_extensions_hostemu_platform_dir}/hostemu.cpp
-              ${build_extensions_hostemu_dir}/cmdparse.cpp)
+              ${build_extensions_hostemu_dir}/cmdparse.cpp
+              # wasmsystem.cls's native side, in every WebAssembly build
+              ${build_extensions_dir}/platform/wasm/rxwasmsys/rxwasmsys.cpp)
   if (NOT DEFINED ORX_WASM_SYSTEM_PACKAGES)
     if (ORX_WASI)
       set (ORX_WASM_SYSTEM_PACKAGES OFF)
@@ -1562,6 +1566,28 @@ install(TARGETS rxregexp RUNTIME COMPONENT Core DESTINATION ${INSTALL_LIB_DIR}
 set_target_properties(rxregexp PROPERTIES SOVERSION ${ORX_API_LEVEL})
 create_install_symlink(rxregexp)
 
+#################### librxchecksum.so ################
+# additional source files required by specific platforms
+if (WIN32)
+   set (platform_rxchecksum_sources ${build_platform_dir}/verinfo.rc)
+endif ()
+
+# Sources for librxchecksum.so
+add_library(rxchecksum SHARED ${build_extensions_checksum_dir}/rxchecksum.cpp
+             ${platform_rxchecksum_sources})
+# Include file definition
+target_include_directories(rxchecksum PUBLIC
+             ${build_lib_dir}
+             ${build_api_dir}
+             ${build_api_platform_dir}
+             ${build_messages_dir})
+# Extra link library definitions
+target_link_libraries(rxchecksum rexx rexxapi ${CMAKE_REQUIRED_LIBRARIES})
+install(TARGETS rxchecksum RUNTIME COMPONENT Core DESTINATION ${INSTALL_LIB_DIR}
+                         LIBRARY DESTINATION ${INSTALL_LIB_DIR} COMPONENT Core)
+set_target_properties(rxchecksum PROPERTIES SOVERSION ${ORX_API_LEVEL})
+create_install_symlink(rxchecksum)
+
 #################### libhostemu.so ################
 # additional source files required by specific platforms
 if (WIN32)
@@ -1662,11 +1688,11 @@ endif ()
 #################### oodialog ################
 if (WIN32)
    set (OOD_MAJOR 4)
-   set (OOD_MINOR 2)
-   set (OOD_MOD_LVL 5)
-   set (OOD_BLD_LVL 12940)
-   set (OOD_VER_STR "4.2.5.12940")
-   set (OOD_COPY_YEAR "2005-2025")
+   set (OOD_MINOR 3)
+   set (OOD_MOD_LVL 0)
+   set (OOD_BLD_LVL 14022)
+   set (OOD_VER_STR "4.3.0.14022")
+   set (OOD_COPY_YEAR "2005-2026")
 
    #################### ooshapes.dll ################
    # Sources for ooshapes.dll
@@ -1922,7 +1948,14 @@ copy_build_file(rxregexp.cls     ${build_extensions_rxregexp_dir})
 copy_build_file(rxftp.cls        ${build_extensions_rxftp_dir})
 copy_build_file(csvStream.cls    ${build_extensions_csvstream_dir})
 copy_build_file(logicalwrapper.cls ${build_extensions_logicalwrapper_dir})
+if (ORX_WASM)
+   # the build and the host of a WebAssembly ooRexx (rxwasmsys, linked in)
+   copy_build_file(wasmsystem.cls ${build_extensions_dir}/platform/wasm/rxwasmsys)
+   add_custom_target(wasm_class_files ALL DEPENDS ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/wasmsystem.cls)
+   install(FILES ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/wasmsystem.cls COMPONENT Core DESTINATION ${INSTALL_CLS_DIR})
+endif ()
 copy_build_file(json.cls         ${build_extensions_json_dir})
+copy_build_file(checksum.cls     ${build_extensions_checksum_dir})
 copy_build_file(json.dtd         ${build_extensions_json_dir})
 copy_build_file(json.xsd         ${build_extensions_json_dir})
 copy_build_file(xmlToJson.xsl    ${build_extensions_json_dir})
@@ -2013,6 +2046,7 @@ add_custom_target(class_files ALL DEPENDS
     ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/csvStream.cls
     ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/logicalwrapper.cls
     ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/json.cls
+    ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/checksum.cls
     ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/json.dtd
     ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/json.xsd
     ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/xmlToJson.xsl
@@ -2038,6 +2072,7 @@ add_custom_target(class_files ALL DEPENDS
     ${CMAKE_SAMPLES_OUTPUT_DIRECTORY}/rexxtry.rex)
 
 install(FILES ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/rxregexp.cls COMPONENT Core DESTINATION ${INSTALL_CLS_DIR})
+install(FILES ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/checksum.cls COMPONENT Core DESTINATION ${INSTALL_CLS_DIR})
 
 install(FILES ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/rxftp.cls COMPONENT Core DESTINATION ${INSTALL_CLS_DIR})
 
@@ -2240,6 +2275,8 @@ if (DOC_SOURCE_DIR)
    install(FILES ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/rxqueue.pdb COMPONENT Core DESTINATION ${INSTALL_EXECUTABLE_DIR}
        CONFIGURATIONS Debug RelWithDebInfo)
    install(FILES ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/rxregexp.pdb COMPONENT Core DESTINATION ${INSTALL_EXECUTABLE_DIR}
+       CONFIGURATIONS Debug RelWithDebInfo)
+   install(FILES ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/rxchecksum.pdb COMPONENT Core DESTINATION ${INSTALL_EXECUTABLE_DIR}
        CONFIGURATIONS Debug RelWithDebInfo)
    install(FILES ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/rxsock.pdb COMPONENT Core DESTINATION ${INSTALL_EXECUTABLE_DIR}
        CONFIGURATIONS Debug RelWithDebInfo)
