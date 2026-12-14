@@ -209,6 +209,8 @@ if (EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "WASI")
 endif ()
 if (CMAKE_SYSTEM_NAME STREQUAL "WASI")
    set (ORX_WASI TRUE)
+   # the WASI build's options, before the configuration checks
+   include(cmake/wasm-wasi.cmake)
 endif ()
 # Set the platform subdirectory name
 if (WIN32)
@@ -736,6 +738,10 @@ elseif (ORX_WASM AND DEFINED ORX_WASM_REXXAPI_SOURCES)
    # a WebAssembly build may give its own (a host without sockets has no
    # use for SysCSStream.cpp and may not compile it)
    set (platform_rexxapi_sources ${ORX_WASM_REXXAPI_SOURCES})
+elseif (ORX_WASI)
+   # WASI preview 1 has no sockets: the API server is used in-process
+   # (SysLoopbackConnection), unless the host has a daemon (orxWasmApiDaemon)
+   set (platform_rexxapi_sources)
 else ()
    set (platform_rexxapi_sources
             ${build_rexxapi_common_platform_dir}/SysCSStream.cpp)
@@ -1065,7 +1071,7 @@ if (ORX_WASM)
               # wasmsystem.cls's native side, in every WebAssembly build
               ${build_extensions_dir}/platform/wasm/rxwasmsys/rxwasmsys.cpp)
   if (NOT DEFINED ORX_WASM_SYSTEM_PACKAGES)
-    if (ORX_WASI)
+    if (ORX_WASI AND NOT ORX_WASM_HOST STREQUAL "java")
       set (ORX_WASM_SYSTEM_PACKAGES OFF)
     else ()
       set (ORX_WASM_SYSTEM_PACKAGES ON)
@@ -1295,6 +1301,52 @@ add_custom_target(rexx_img ALL DEPENDS ${ORX_IMAGE_OUTPUT_LOCATION}/rexx.img)
 if (EMSCRIPTEN)
   # the Emscripten build: sources, options, link flags
   include(cmake/wasm-emscripten.cmake)
+elseif (ORX_WASI)
+  # what WASI preview 1 lacks (SysWasiCompat.h), in librexx
+  target_sources(rexx PRIVATE ${build_common_dir}/platform/wasi/SysWasiCompat.cpp)
+  if (ORX_WASM_HOST STREQUAL "java")
+    # the JVM host (wasm-wasi.cmake): its functions, in librexx
+    set (java_host_sources
+         ${build_common_dir}/platform/java/SysWasmHostJava.cpp
+         ${build_common_dir}/platform/java/SysFileCallsJava.cpp
+         ${build_common_dir}/platform/java/SysSocketsJava.cpp
+         ${build_common_dir}/platform/java/SysWasiCompatJava.cpp)
+    target_sources(rexx PRIVATE ${java_host_sources}
+         ${build_common_dir}/platform/java/SysHostedJava.cpp)
+    # the host's own calls are not redirected to it (SysFileCallsJava.h)
+    set_property(SOURCE ${java_host_sources} APPEND PROPERTY COMPILE_DEFINITIONS ORX_WASI_FS_IMPLEMENTATION)
+    # the API server shared between processes, over the JVM host's
+    # connections: the client's daemon and the daemon itself (rexx
+    # --orx-wasm-rxapi), weak symbols there, so in librexx too, as Node's
+    target_sources(rexx PRIVATE ${build_rexxapi_common_dir}/platform/java/SysJavaConnection.cpp)
+    target_include_directories(rexx PRIVATE ${build_rexxapi_server_dir}
+                               ${build_rexxapi_common_dir}/platform/java)
+    # the embedded mode (rexx --orx-wasm-embedded), in rexx's own command
+    target_sources(rexx_exe PRIVATE ${build_utilities_dir}/rexx/platform/java/RexxEmbeddedJava.cpp)
+    # SysWasiSockets.h, for rxsock
+    target_include_directories(rexx PRIVATE ${build_common_dir}/platform/java)
+    # every name libc is given goes through SysFileCallsJava.cpp (a Windows host's
+    # names); open, read, write, lseek, close too: a Windows device (NUL,
+    # CON...) never goes to WASI.  The main thread's C stack is 2 MB (about
+    # 26,000 levels of Rexx recursion; natively about 15,000-22,500 with
+    # 8 MB): its Rexx levels also nest on the launcher's Java stack, and
+    # error 11 must come before that runs out.
+    foreach (t rexx_exe rexximage)
+      target_link_options(${t} PRIVATE
+          -Wl,--wrap=__wasilibc_find_relpath_alloc
+          -Wl,--wrap=open,--wrap=read,--wrap=write,--wrap=lseek,--wrap=close
+          -Wl,-z,stack-size=2097152)
+    endforeach ()
+  endif ()
+  # .WasmSystem~toolchain and ~toolchainVersion (rxwasmsys.cpp): wasi-sdk and
+  # its major version, from the first line of its VERSION file ("34.0")
+  set (ORX_WASI_SDK_VERSION "")
+  if (EXISTS ${WASI_SDK_PREFIX}/VERSION)
+    file (STRINGS ${WASI_SDK_PREFIX}/VERSION ORX_WASI_SDK_VERSION LIMIT_COUNT 1)
+    string (REGEX REPLACE "^([0-9]+).*" "\\1" ORX_WASI_SDK_VERSION "${ORX_WASI_SDK_VERSION}")
+  endif ()
+  set_property(SOURCE ${build_extensions_dir}/platform/wasm/rxwasmsys/rxwasmsys.cpp APPEND PROPERTY
+               COMPILE_DEFINITIONS ORX_WASM_TOOLCHAIN="wasi-sdk" ORX_WASM_TOOLCHAIN_VERSION="${ORX_WASI_SDK_VERSION}")
 endif ()
 install(PROGRAMS ${ORX_IMAGE_OUTPUT_LOCATION}/rexx.img COMPONENT Core DESTINATION ${INSTALL_LIB_DIR} PERMISSIONS OWNER_EXECUTE GROUP_EXECUTE WORLD_EXECUTE OWNER_WRITE OWNER_READ GROUP_READ WORLD_READ)
 

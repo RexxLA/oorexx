@@ -461,7 +461,9 @@ void Activity::generateRandomNumberSeed()
     // reasonably random starting seed.  Using both the time and
     // clock makes things a little more random, and the process
     // id and thread id lessens the chance that we get a repeat.
-    srand((int)time(NULL) + (int)clock() + SysProcess::getPid() + (intptr_t)currentThread.getThreadID());
+    // The sum is done unsigned: in an int, time() plus clock() overflows
+    // after a few minutes of CPU time (undefined behaviour).
+    srand((unsigned int)((uintptr_t)time(NULL) + (uintptr_t)clock() + (uintptr_t)SysProcess::getPid() + (uintptr_t)currentThread.getThreadID()));
 
     // the random number implementations vary on how large the
     // values are, but the are guaranteed to be at least 16-bit
@@ -1959,7 +1961,7 @@ void Activity::display(DirectoryClass *exobj)
             {
                 // not a string: its default name, which runs no Rexx code
                 Protected<RexxString> text = isOfClassType(String, line) ? (RexxString *)line : line->defaultName();
-                currentRexxFrame->displayUsingTraceOutput(this, text);
+                RexxActivation::displayUsingTraceOutput(this, currentRexxFrame, text);
             }
         }
     }
@@ -1997,7 +1999,7 @@ void Activity::display(DirectoryClass *exobj)
 
     // and finally the primary error message
     text = text->concat((RexxString *)exobj->get(GlobalNames::ERRORTEXT));
-    currentRexxFrame->displayUsingTraceOutput(this, text);
+    RexxActivation::displayUsingTraceOutput(this, currentRexxFrame, text);
 
     // now add the secondary message if we have one.
     RexxString *secondary = (RexxString *)exobj->get(GlobalNames::MESSAGE);
@@ -2012,7 +2014,7 @@ void Activity::display(DirectoryClass *exobj)
         text = text->concat(secondary);
 
         // and write that out also
-        currentRexxFrame->displayUsingTraceOutput(this, text);
+        RexxActivation::displayUsingTraceOutput(this, currentRexxFrame, text);
     }
 }
 
@@ -2040,7 +2042,7 @@ void Activity::displayDebug(DirectoryClass *exobj)
     text = text->concatWith((exobj->get(GlobalNames::RC))->requestString(), ' ');
     text = text->concatWithCstring(":  ");
     text = text->concatWith((RexxString *)exobj->get(GlobalNames::ERRORTEXT), ' ');
-    currentRexxFrame->displayUsingTraceOutput(this, text);
+    RexxActivation::displayUsingTraceOutput(this, currentRexxFrame, text);
 
 
     // now any secondary message
@@ -2051,7 +2053,7 @@ void Activity::displayDebug(DirectoryClass *exobj)
         text = text->concatWith((RexxString *)exobj->get(GlobalNames::CODE), ' ');
         text = text->concatWithCstring(":  ");
         text = text->concat(secondary);
-        currentRexxFrame->displayUsingTraceOutput(this, text);
+        RexxActivation::displayUsingTraceOutput(this, currentRexxFrame, text);
     }
 }
 
