@@ -1287,11 +1287,16 @@ BOOL DeletePMGroup(const char *lpszGroup)
 {
     char buf[512];
 
-    if (lpszGroup && lstrlen(lpszGroup))
+    if (lpszGroup == NULL || *lpszGroup == '\0')
     {
-        wsprintf(buf,
-                 "[DeleteGroup(%s)]",
-                 lpszGroup);
+        return FALSE;
+    }
+
+    // The name is not limited: a longer command than buf can hold is an error.
+    int n = snprintf(buf, sizeof(buf), "[DeleteGroup(%s)]", lpszGroup);
+    if (n < 0 || n >= (int)sizeof(buf))
+    {
+        return FALSE;
     }
 
     return ProgmanCmd(buf);
@@ -1301,12 +1306,16 @@ BOOL ShowPMGroup(const char *lpszGroup, WORD wCmd)
 {
     char buf[512];
 
-    if (lpszGroup && lstrlen(lpszGroup))
+    if (lpszGroup == NULL || *lpszGroup == '\0')
     {
-        wsprintf(buf,
-                 "[ShowGroup(%s,%u)]",
-                 lpszGroup,
-                 wCmd);
+        return FALSE;
+    }
+
+    // The name is not limited: a longer command than buf can hold is an error.
+    int n = snprintf(buf, sizeof(buf), "[ShowGroup(%s,%u)]", lpszGroup, wCmd);
+    if (n < 0 || n >= (int)sizeof(buf))
+    {
+        return FALSE;
     }
 
     return ProgmanCmd(buf);
@@ -1361,11 +1370,16 @@ BOOL DeletePMItem(const char *lpszItem)
 {
     char buf[512];
 
-    if (lpszItem && lstrlen(lpszItem))
+    if (lpszItem == NULL || *lpszItem == '\0')
     {
-        wsprintf(buf,
-                 "[DeleteItem(%s)]",
-                 lpszItem);
+        return FALSE;
+    }
+
+    // The name is not limited: a longer command than buf can hold is an error.
+    int n = snprintf(buf, sizeof(buf), "[DeleteItem(%s)]", lpszItem);
+    if (n < 0 || n >= (int)sizeof(buf))
+    {
+        return FALSE;
     }
 
     return ProgmanCmd(buf);
@@ -1613,12 +1627,21 @@ BOOL AddPMDesktopIcon(const char *lpszName,
                 if ( bRc)
                 {
                     //.lnk must be added to identify the file as a shortcut
-                    sprintf( szShortCutName, "%s\\%s.lnk", szDesktopDir, lpszName);
+                    int n = snprintf(szShortCutName, sizeof(szShortCutName), "%s\\%s.lnk", szDesktopDir, lpszName);
+                    if (n < 0 || n >= (int)sizeof(szShortCutName))
+                    {
+                        bRc = FALSE;
+                    }
                 }
             }
             else   /* empty specifier so it's a link */
             {
-                sprintf( szShortCutName, "%s.lnk", lpszName); /* lpszName contains a full qualified filename */
+                /* lpszName contains a full qualified filename */
+                int n = snprintf(szShortCutName, sizeof(szShortCutName), "%s.lnk", lpszName);
+                if (n < 0 || n >= (int)sizeof(szShortCutName))
+                {
+                    bRc = FALSE;
+                }
             }
 
             // Continueonly, if bRC is TRUE
@@ -1634,12 +1657,8 @@ BOOL AddPMDesktopIcon(const char *lpszName,
                 {
                     bRc = FALSE;
                 }
-                ppf->Release();
             }
-            else
-            {
-                bRc = FALSE;
-            }
+            ppf->Release();
         }
         else
         {
@@ -1693,7 +1712,11 @@ INT DelPMDesktopIcon( const char *lpszName, const char *lpszLocation)
     }
 
     //.lnk must be added to identify the file as a shortcut
-    sprintf( szShortCutName, "%s\\%s.lnk", szDesktopDir, lpszName);
+    int n = snprintf(szShortCutName, sizeof(szShortCutName), "%s\\%s.lnk", szDesktopDir, lpszName);
+    if (n < 0 || n >= (int)sizeof(szShortCutName))
+    {
+        return ERROR_FILENAME_EXCED_RANGE;
+    }
 
     if (!DeleteFile(szShortCutName))
     {
@@ -1941,12 +1964,20 @@ void getEventDescription(PEVENTLOGRECORD pEvLogRecord , const char *pchSource, c
 
     HINSTANCE hInstance = NULL;        // handle for message files
     LPVOID    lpMsgBuf = NULL;         // buffer to format the string
-    char      *pSubstitutions[100];    // array of substitution strings
     char      chMessageFile[MAX_PATH]; // name of message file
     char      *pchPercent;             // pointer to "%%" within a substitution string
 
-    // Initialize the array of substitution strings.
-    memset(pSubstitutions, 0, sizeof(pSubstitutions));
+    // The array of substitution strings. A record can have any number of them
+    // (NumStrings is a WORD), so it is allocated. FormatMessage() takes inserts
+    // %1 to %99 from it, so it has at least 99 entries, and the ones the record
+    // does not have are NULL, as are the entries after them.
+    size_t countSubstitutions = (pEvLogRecord->NumStrings > 99 ? pEvLogRecord->NumStrings : 99) + 1;
+    char **pSubstitutions = (char **)LocalAlloc(LPTR, countSubstitutions * sizeof(char *));
+    if ( pSubstitutions == NULL )
+    {
+        *ppMessage = (char *)LocalAlloc(LPTR, 1);
+        return;
+    }
 
     // Point to first substitution string in the event log record.
     pchString = (char*)pEvLogRecord + pEvLogRecord->StringOffset;
@@ -2055,6 +2086,7 @@ void getEventDescription(PEVENTLOGRECORD pEvLogRecord , const char *pchSource, c
     {
         LocalFree(pSubstitutions[i]);
     }
+    LocalFree(pSubstitutions);
 }
 
 /**
@@ -2141,7 +2173,8 @@ size_t getEventBinaryData(PEVENTLOGRECORD pEvLogRecord, char **ppBinData )
 
         for ( DWORD i = 0; i < pEvLogRecord->DataLength; i++ )
         {
-            _snprintf(pTemp, sizeof(pTemp), "%02x", *pRecData);
+            // unsigned: a char >= 0x80 would be "ffffff80", cut to "ff"
+            _snprintf(pTemp, sizeof(pTemp), "%02x", (unsigned char)*pRecData);
             memcpy(p, pTemp, 2);
             p += 2;
             pRecData++;
@@ -2783,14 +2816,42 @@ RexxMethod3(uint32_t, WSEventLog_clear, OPTIONAL_CSTRING, server, OPTIONAL_CSTRI
     char *pDupeName = NULL;
     if ( backupFile != NULL )
     {
-        pDupeName = (char *)LocalAlloc(LPTR, MAX_PATH);
-        if ( ! pDupeName )
+        // The name must fit in MAX_PATH, the extension included, or the log
+        // would be cleared without a backup (or with a different name).
+        if ( strlen(backupFile) >= MAX_PATH )
         {
-            outOfMemoryException(context);
-            return 0;
+            rc = ERROR_FILENAME_EXCED_RANGE;
         }
-        strcpy(pDupeName, backupFile);
-        PathAddExtension(pDupeName, ".evt");
+        else
+        {
+            pDupeName = (char *)LocalAlloc(LPTR, MAX_PATH);
+            if ( ! pDupeName )
+            {
+                if ( didOpen )
+                {
+                    CloseEventLog(hEventLog);
+                }
+                outOfMemoryException(context);
+                return 0;
+            }
+            strcpy(pDupeName, backupFile);
+            PathAddExtension(pDupeName, ".evt");
+            if ( *PathFindExtension(pDupeName) == '\0' )
+            {
+                // No room for the extension.
+                rc = ERROR_FILENAME_EXCED_RANGE;
+            }
+        }
+
+        if ( rc != 0 )
+        {
+            LocalFree(pDupeName);
+            if ( didOpen )
+            {
+                CloseEventLog(hEventLog);
+            }
+            return rc;
+        }
     }
 
     if ( ClearEventLog(hEventLog, pDupeName) == 0 )

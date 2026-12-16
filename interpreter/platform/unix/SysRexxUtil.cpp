@@ -164,6 +164,7 @@
 #include "RexxUtilCommon.hpp"
 #if defined(ORX_WASM)
 #include "SysFileSystemHosted.hpp"     // a host whose file names are its own
+#include "SysRexxUtilHosted.hpp"       // a host whose system is its own
 #include "SysWasmHost.hpp"             // ORX_WASM_ATTRIBUTE_*
 #endif
 #include "Utilities.hpp"
@@ -186,102 +187,154 @@
 
 #define  ERROR_NOMEM      "2"          /* Insufficient memory        */
 
-/******************************************************************************/
-/* Defines used by SysGetKey                                                  */
-/******************************************************************************/
-
-#define stty(a,b)         (void)tcsetattr(a,TCSANOW,b) /* simple set attr.    */
-#define gtty(a,b)         (void)tcgetattr(a,b)         /* simple get attr.    */
-#define discard_input(a)  tcflush(a,TCIFLUSH)          /* simple flush        */
-#define restore_tty(a)    stty(ttyfd,a)                /* new settings STDIN  */
-
-
-/* original terminal settings                                                 */
-struct termios in_orig;                /* original settings (important!!)     */
-
-
 /*********************************************************************/
 /****************  REXXUTIL Supporting Functions  ********************/
 /****************  REXXUTIL Supporting Functions  ********************/
 /****************  REXXUTIL Supporting Functions  ********************/
 /*********************************************************************/
 
-void restore_terminal(int signal)
+/******************************************************************************/
+/* getkey: support for SysGetKey                                              */
+/******************************************************************************/
+
+// the terminal settings to restore, also from the signal handler
+static struct termios originalTerminal;
+// set by the signal handler: the process was stopped (Ctrl-Z) and continued
+static volatile sig_atomic_t getkeySignaled;
+
+// The signals that end or stop the process while the terminal does not have
+// its own settings.
+static const int getkeySignals[] = { SIGINT, SIGTERM, SIGQUIT, SIGHUP, SIGTSTP,
+                                     SIGSEGV, SIGFPE, SIGILL, SIGBUS, SIGPIPE };
+static const size_t getkeySignalCount = sizeof(getkeySignals) / sizeof(getkeySignals[0]);
+
+
+/**
+ * Handler, while getkey() waits, for the signals that nobody else handles:
+ * restore the terminal and let the signal do what it does by default.
+ *
+ * @param sig    The signal number.
+ */
+static void getkeySignalHandler(int sig)
 {
-    stty(STDIN_FILENO, &in_orig);          /* restore the terminal settings        */
-    raise(signal);                         /* propagate signal                     */
+    int savedErrno = errno;
+    getkeySignaled = 1;
+    tcsetattr(STDIN_FILENO, TCSANOW, &originalTerminal);
+
+    // the default action must be back before raise(), or the signal would
+    // come here again, for ever. All signals are blocked in this handler, so
+    // the process ends (or stops) when the handler returns.
+    struct sigaction defaultAction;
+    defaultAction.sa_handler = SIG_DFL;
+    sigfillset(&defaultAction.sa_mask);
+    defaultAction.sa_flags = 0;
+    sigaction(sig, &defaultAction, NULL);
+    raise(sig);
+    errno = savedErrno;
 }
 
-/******************************************************************************/
-/* getkey                                                                     */
-/******************************************************************************/
-/* echo == false => no echo                                                   */
-/* echo == true  => echo                                                      */
-/******************************************************************************/
-int getkey(char *ret, bool echo)
+
+/**
+ * Read a key from the terminal, without waiting for Enter.
+ *
+ * A signal that has a handler (the interpreter's own for SIGINT, SIGTERM and
+ * SIGHUP, which raise HALT, or that of a program that embeds the
+ * interpreter) is left to that handler, and ends the wait.
+ *
+ * @param ret    Receives the key as an ASCII-Z string; the null string if
+ *               standard input is not a terminal, or if no key was read.
+ * @param echo   True if the key should be echoed.
+ */
+static void getkey(char *ret, bool echo)
 {
-    /* restore original TTY settings on exit */
+    ret[0] = '\0';
 
-    int ttyfd = STDIN_FILENO;              /* standard tty filedescriptor        */
-    /* Set the cleanup handler for unconditional process termination              */
-    struct sigaction new_action;
-
-
-    /* Set up the structure to specify the new action                             */
-    new_action.sa_handler = restore_terminal;
-    sigfillset(&new_action.sa_mask);
-    new_action.sa_flags = SA_RESTART;
-
-    /* Termination signals                                                        */
-    sigaction(SIGINT, &new_action, NULL);  /* exitClear on SIGINT signal          */
-    sigaction(SIGTERM, &new_action, NULL); /* exitClear on SIGTERM signal         */
-    sigaction(SIGQUIT, &new_action, NULL); /* exitClear on SIGQUIT signal         */
-    sigaction(SIGHUP, &new_action, NULL);  /* exitClear on SIGHUP signal          */
-    sigaction(SIGTSTP, &new_action, NULL); /* exitClear on SIGTSTP signal         */
-    sigaction(SIGTTIN, &new_action, NULL); /* exitClear on SIGTTIN signal         */
-    sigaction(SIGTTOU, &new_action, NULL); /* exitClear on SIGTTOU signal         */
-    /* Error signals                                                              */
-    sigaction(SIGSEGV, &new_action, NULL); /* exitClear on SIGSEGV signal         */
-    sigaction(SIGFPE, &new_action, NULL);  /* exitClear on SIGFPE signal          */
-    sigaction(SIGILL, &new_action, NULL);  /* exitClear on SIGILL signal          */
-    sigaction(SIGBUS, &new_action, NULL);  /* exitClear on SIGBUS signal          */
-    sigaction(SIGPIPE, &new_action, NULL); /* exitClear on broken pipe            */
-
-
-    if (!isatty(ttyfd))                 /* connected to a terminal ?          */
+    // connected to a terminal?
+    if (!isatty(STDIN_FILENO))
     {
-        ret[0] = '\0';
-        return 0;
+        return;
     }
-    ttyfd = STDIN_FILENO;                 /* STDIN_FILENO is out default fd     */
 
-    /* open tty                           */
-    ttyfd = open("/dev/tty", O_RDONLY);   /* get filedescriptor (fd) for tty    */
+#if defined(ORX_WASM)
+    // the C library may not be able to set the terminal: the host reads the key
+    if (orxWasmReadKey != NULL)
+    {
+        int key = orxWasmReadKey(echo ? 1 : 0);
+        if (key > -2)
+        {
+            ret[0] = key < 0 ? '\0' : (char)key;
+            ret[1] = '\0';
+            return;
+        }
+    }
+#endif
 
-    struct termios in_raw;                /* global for save reset after SIGNAL */
+    // a host without terminal control (WASI) reads the key as it comes
+    bool hasSettings = tcgetattr(STDIN_FILENO, &originalTerminal) == 0;
 
-    gtty(ttyfd, &in_orig);                /* determine existing tty settings */
+    struct termios rawTerminal = originalTerminal;
+    rawTerminal.c_lflag &= ~ICANON;       // no canonical mode
+    if (!echo)
+    {
+        rawTerminal.c_lflag &= ~ECHO;
+    }
+    rawTerminal.c_cc[VMIN] = 1;           // read 1 byte before returning
+    rawTerminal.c_cc[VTIME] = 0;          // no timeout
 
-    /* restore original TTY settings on exit */
+    struct sigaction newAction;
+    newAction.sa_handler = getkeySignalHandler;
+    sigfillset(&newAction.sa_mask);
+    newAction.sa_flags = 0;               // no SA_RESTART: see the loop below
 
-    /* change STDIN settings to raw */
-    gtty(ttyfd, &in_raw);                 /* save old settings                  */
+    int key;
+    do
+    {
+        getkeySignaled = 0;
 
-    in_raw.c_lflag &= ~ICANON;            /* no canonical mode                  */
-    if (!echo)                            /* no echo flag set                   */
-        in_raw.c_lflag &= ~ECHO;            /* no echo                            */
-    in_raw.c_cc[VMIN] = 1;                /* read 1 byte before returning       */
-    in_raw.c_cc[VTIME] = 0;               /* return immediatly (no timeout)     */
-    stty(ttyfd, &in_raw);                 /* execute settings now!              */
+        // handle only the signals that would end or stop the process
+        bool handled[getkeySignalCount];
+        for (size_t i = 0; i < getkeySignalCount; i++)
+        {
+            struct sigaction oldAction;
+            handled[i] = hasSettings && sigaction(getkeySignals[i], NULL, &oldAction) == 0 &&
+                         oldAction.sa_handler == SIG_DFL &&
+                         sigaction(getkeySignals[i], &newAction, NULL) == 0;
+        }
 
+        if (hasSettings)
+        {
+            tcsetattr(STDIN_FILENO, TCSANOW, &rawTerminal);
+        }
+        key = getchar();
+        if (key == EOF)
+        {
+            clearerr(stdin);              // an interrupted read is not an error
+        }
+        if (hasSettings)
+        {
+            tcsetattr(STDIN_FILENO, TCSANOW, &originalTerminal);
+        }
 
-    ret[0] = getchar();                   /* read the char                      */
+        // and give them back
+        struct sigaction defaultAction;
+        defaultAction.sa_handler = SIG_DFL;
+        sigfillset(&defaultAction.sa_mask);
+        defaultAction.sa_flags = 0;
+        for (size_t i = 0; i < getkeySignalCount; i++)
+        {
+            if (handled[i])
+            {
+                sigaction(getkeySignals[i], &defaultAction, NULL);
+            }
+        }
+        // stopped and continued: go on waiting
+    } while (key == EOF && getkeySignaled);
 
-    ret[1] = '\0';                        /* terminate string                   */
-
-    restore_tty(&in_orig);                /* for standard I/O behavior          */
-    close(ttyfd);                         /* close the terminal                 */
-    return 0;                             /* everything is fine                 */
+    if (key != EOF)
+    {
+        ret[0] = (char)key;
+        ret[1] = '\0';
+    }
 }
 
 // below are Windows-specific implementations of TreeFinder methods.
@@ -767,6 +820,12 @@ void TreeFinder::fixupFilePath()
 **********************************************************************/
 RexxRoutine0(int, SysCls)
 {
+#if defined(ORX_WASM)
+    if (hostRexxUtil() != NULL)
+    {
+        return hostRexxUtil()->clearScreen();
+    }
+#endif
     return system("clear");
 }
 
@@ -1377,8 +1436,32 @@ RexxRoutine1(int, SysCloseMutexSem, uintptr_t, vhandle)
 *            >0   errno from setpriority() failure                       *
 *                                                                        *
 *************************************************************************/
+#if defined(ORX_WASM)
+// the arguments are the host's, if its system is its own (a Windows host: the
+// class and the level of SysSetPriority() on Windows)
+RexxRoutine2(int, SysSetPriority, OPTIONAL_RexxObjectPtr, cls, RexxObjectPtr, prioArg)
+{
+    if (hostRexxUtil() != NULL)
+    {
+        return hostRexxUtil()->setPriority(context, cls, prioArg);
+    }
+    int32_t prio = 0;
+    int32_t ignored;
+    for (int position = 1; position <= 2; position++)
+    {
+        RexxObjectPtr arg = position == 1 ? cls : prioArg;
+        if (arg != NULLOBJECT && !context->Int32(arg, position == 1 ? &ignored : &prio))
+        {
+            context->RaiseException(Rexx_Error_Invalid_argument_range,
+                context->ArrayOfFour(context->WholeNumber(position), context->Int32ToObject(INT32_MIN),
+                                     context->Int32ToObject(INT32_MAX), arg));
+            return 0;
+        }
+    }
+#else
 RexxRoutine2(int, SysSetPriority, OPTIONAL_int32_t, cls, int32_t, prio)
 {
+#endif
     // priority is the negated prio argument
     return setpriority(PRIO_PROCESS, 0, -prio) == 0 ? 0 : HOST_ERRNO(errno);
 }
@@ -1496,7 +1579,27 @@ char* getErrorMessage(const char *repository, int setnum, int msgnum)
         }
         return strdup(msg);
     }
-#if defined( HAVE_CATOPEN )
+#if defined(ORX_WASM)
+    // the C libraries of WebAssembly do not read message catalogs
+    char *text = NULL;
+    switch (readCatalogMessage(repository, setnum, msgnum, &text))
+    {
+        case CATALOG_MESSAGE:
+            // an empty message is as none
+            if (text != NULL && *text != '\0')
+            {
+                return text;
+            }
+            free(text);
+            return strdup("Error: Message not found");
+        case CATALOG_NO_MESSAGE:
+            return strdup("Error: Message not found");
+        case CATALOG_INVALID:
+            return strdup("Error: Invalid message catalog");
+        default:
+            return strdup("Error: Message catalog not found");
+    }
+#elif defined( HAVE_CATOPEN )
 
     // if name doesn't contain a '/' catopen() will search along NLSPATH
     // NLSPATH may contain both %N, which is replaced by the specified
@@ -1637,10 +1740,13 @@ RexxRoutine1(RexxStringObject, SysGetKey, OPTIONAL_CSTRING, echoArg)
 * Return:    Process_ID   ( to parent child''s ID / to child the ID 0 )  *
 *************************************************************************/
 
+// (not in a WebAssembly build: a module cannot be copied as it runs)
+#if !defined(ORX_WASM)
 RexxRoutine0(int, SysFork)
 {
     return fork();
 }
+#endif
 
 /*************************************************************************
 * Function:  SysWait                                                     *
@@ -1652,12 +1758,15 @@ RexxRoutine0(int, SysFork)
 * Return:    exit code of child                                          *
 *************************************************************************/
 
+// (not in a WebAssembly build, which has no child processes to wait for)
+#if !defined(ORX_WASM)
 RexxRoutine0(int, SysWait)
 {
     int iStatus;
     wait(&iStatus);
     return iStatus;
 }
+#endif
 
 /*************************************************************************
 * Function:  SysCreatePipe                                               *
@@ -1736,6 +1845,23 @@ RexxRoutine2(RexxObjectPtr, SysGetFileDateTime, CSTRING, file, OPTIONAL_CSTRING,
 
     RoutineQualifiedName qualifiedName(context, file);
 
+#if defined(ORX_WASM)
+    // a host whose files also have a creation time
+    if (hostRexxUtil() != NULL && timesel != NULL && (timesel[0] == 'c' || timesel[0] == 'C') &&
+        strchr(hostRexxUtil()->timeSelectors(), 'C') != NULL)
+    {
+        long long created;
+        if (orxWasmFileCreationTime(qualifiedName, &created) != 1)
+        {
+            return context->WholeNumber(-1);
+        }
+        time_t creation = (time_t)created;
+        newtime = localtime(&creation);
+        char creationTime[100];
+        strftime(creationTime, sizeof(creationTime), "%Y-%m-%d %H:%M:%S", newtime);
+        return context->NewStringFromAsciiz(creationTime);
+    }
+#endif
     if (timesel != NULL &&
         timesel[0] != 'a' && timesel[0] != 'A' &&
         timesel[0] != 'w' && timesel[0] != 'W')
@@ -1829,6 +1955,13 @@ RexxRoutine3(int, SysSetFileDateTime, CSTRING, filename, OPTIONAL_CSTRING, newda
                 return -1;
             }
         }
+#if defined(ORX_WASM)
+        // a host that does not take a date that does not exist
+        if (hostRexxUtil() != NULL && !hostRexxUtil()->validTime(newtime))
+        {
+            return -1;
+        }
+#endif
         // mktime() should determine whether DST is in effect at the
         // specified time.
         newtime->tm_isdst = -1;
@@ -1877,11 +2010,37 @@ RexxRoutine1(RexxObjectPtr, SysQueryProcess, OPTIONAL_CSTRING, selector)
     }
     else if (!strcasecmp(selector, "PGID"))
     {
+#if defined(ORX_WASM)
+        // what the host does not tell is not answered
+        pid_t group = getpgid(getppid());
+        if (group == -1)
+        {
+            context->InvalidRoutine();
+            return NULLOBJECT;
+        }
+        return context->Int32ToObject(group);
+#else
         return context->Int32ToObject(getpgid(getppid()));
+#endif
     }
     else if (!strcasecmp(selector, "PPRIO"))
     {
+#if defined(ORX_WASM)
+        errno = 0;                     // -1 is a priority too
+        int priority = getpriority(PRIO_PROCESS, 0);
+        if (errno != 0)
+        {
+            context->InvalidRoutine();
+            return NULLOBJECT;
+        }
+        if (hostRexxUtil() != NULL)
+        {
+            return context->String(hostRexxUtil()->priorityName(priority));
+        }
+        return context->Int32ToObject(priority);
+#else
         return context->Int32ToObject(getpriority(PRIO_PROCESS, 0));
+#endif
     }
 
     struct rusage struResUse;
@@ -1890,6 +2049,13 @@ RexxRoutine1(RexxObjectPtr, SysQueryProcess, OPTIONAL_CSTRING, selector)
     /* Get process usage data and keep calls together at the end of      */
     /* the function SysQueryProcess.                                     */
     iRc = getrusage(RUSAGE_SELF, &struResUse);
+#if defined(ORX_WASM)
+    if (iRc != 0)
+    {
+        context->InvalidRoutine();
+        return NULLOBJECT;
+    }
+#endif
     if (iRc)
     {
         char buffer[100];
@@ -2007,6 +2173,15 @@ RexxRoutine1(RexxObjectPtr, SysQueryProcess, OPTIONAL_CSTRING, selector)
 
 RexxRoutine1(RexxStringObject, SysGetErrorText, int32_t, errnum)
 {
+#if defined(ORX_WASM)
+    // a host whose error codes are its own: the functions return those
+    if (hostRexxUtil() != NULL)
+    {
+        char text[1024];
+        return hostRexxUtil()->errorText(errnum, text, sizeof(text)) ?
+               context->NewStringFromAsciiz(text) : context->NullString();
+    }
+#endif
     const char *errmsg = strerror(HOST_ERRNO_REVERSE(errnum));
     if (errmsg == NULL)
     {

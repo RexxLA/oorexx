@@ -1510,6 +1510,14 @@ RexxObjectPtr SafeArray2ArrayClass(RexxThreadContext *context, VARIANT *pVariant
     EmbeddedVT = V_VT(pVariant) & VT_TYPEMASK;
     lDimensions = SafeArrayGetDim(pSafeArray);
 
+    // An element of a VT_RECORD array is a structure of any size: it cannot
+    // be read into a VARIANT.
+    if ( EmbeddedVT == VT_RECORD )
+    {
+        context->RaiseException1(Rexx_Error_Variant2Rexx, context->String("VT_ARRAY of VT_RECORD"));
+        return NULLOBJECT;
+    }
+
     /* alloc an array of lDimensions LONGs to hold the indices */
     lpIndices=(PLONG) ORexxOleAlloc(sizeof(LONG)*lDimensions);
     /* alloc an array of lDimensions LONGs to hold the upper bound */
@@ -1565,9 +1573,16 @@ RexxObjectPtr SafeArray2ArrayClass(RexxThreadContext *context, VARIANT *pVariant
         V_VT(&sVariant) = EmbeddedVT;
 
         // if (EmbeddedVT == VT_VARIANT || EmbeddedVT == VT_BSTR)  // treat VT_BSTR like VT_VARIANT
+        // SafeArrayGetElement() writes the element where pTarget points: a
+        // whole VARIANT, a DECIMAL (which takes the whole VARIANT, its vt
+        // too), or a value of the union, which is at most 8 bytes.
         if (EmbeddedVT == VT_VARIANT)
         {
             pTarget = (PVOID) &sVariant;
+        }
+        else if (EmbeddedVT == VT_DECIMAL)
+        {
+            pTarget = (PVOID) &(V_DECIMAL(&sVariant));
         }
         else
         {
@@ -1575,6 +1590,10 @@ RexxObjectPtr SafeArray2ArrayClass(RexxThreadContext *context, VARIANT *pVariant
         }
 
         hResult = SafeArrayGetElement(pSafeArray, lpIndices, pTarget);
+        if (hResult == S_OK && EmbeddedVT == VT_DECIMAL)
+        {
+            V_VT(&sVariant) = VT_DECIMAL;   // the DECIMAL overwrote it
+        }
         if (hResult == S_OK)
         {
             /* create a new REXX object from the result */
@@ -2024,8 +2043,12 @@ bool Rexx2Variant(RexxThreadContext *context, RexxObjectPtr _RxObject, VARIANT *
     {
         // if called from OLEObject_Unknown: may contain an array as argument which might
         // be set to VT_EMPTY there which causes an error when doing a SafeArrayCreate;
-        // therefore if DestVt is set to VT_EMPTY we use VT_VARIANT instead
-        bool bRes=ArrayClass2SafeArray(context, RxObject, pVariant, (DestVt==VT_EMPTY ? VT_VARIANT : DestVt ) );
+        // therefore if DestVt is set to VT_EMPTY we use VT_VARIANT instead.
+        // The same for VT_PTR (the type of a VARIANT* parameter in the type
+        // library) and VT_SAFEARRAY (a SAFEARRAY parameter, whose element
+        // type is not kept): SafeArrayCreate() fails with them too.
+        VARTYPE ArrayVt = (DestVt == VT_EMPTY || DestVt == VT_PTR || DestVt == VT_SAFEARRAY) ? VT_VARIANT : DestVt;
+        bool bRes=ArrayClass2SafeArray(context, RxObject, pVariant, ArrayVt);
         return bRes;
     }
 
@@ -2289,8 +2312,48 @@ bool ArrayClass2SafeArray(RexxThreadContext *context, RexxObjectPtr RxArray, VAR
             }
         }
 
+        // An element of a typed array must be of its type: Rexx2Variant()
+        // leaves a string as a VT_BSTR when it cannot convert it.
+        if ( ArrayVt != VT_VARIANT && V_VT(&sVariant) != ArrayVt )
+        {
+            if ( FAILED(VariantChangeType(&sVariant, &sVariant, 0, ArrayVt)) )
+            {
+                VariantClear(&sVariant);
+                ORexxOleFree(pArrayBounds);
+                ORexxOleFree(lpIndices);
+                context->RaiseException1(Rexx_Error_Rexx2Variant, RexxItem);
+                return false;
+            }
+        }
+
+        // SafeArrayPutElement() takes a pointer to the element, except for
+        // VT_BSTR, VT_DISPATCH and VT_UNKNOWN, where it takes the element
+        // itself (the string or the interface pointer).
+        void *pElement;
+        switch ( ArrayVt )
+        {
+            case VT_VARIANT :
+                pElement = &sVariant;
+                break;
+            case VT_BSTR :
+                pElement = V_BSTR(&sVariant);
+                break;
+            case VT_DISPATCH :
+                pElement = V_DISPATCH(&sVariant);
+                break;
+            case VT_UNKNOWN :
+                pElement = V_UNKNOWN(&sVariant);
+                break;
+            case VT_DECIMAL :
+                pElement = &(V_DECIMAL(&sVariant));
+                break;
+            default :
+                pElement = &(V_NONE(&sVariant));
+                break;
+        }
+
         /* set into the SafeArray */
-        hResult = SafeArrayPutElement(pSafeArray, lpIndices, &sVariant);
+        hResult = SafeArrayPutElement(pSafeArray, lpIndices, pElement);
         if (FAILED(hResult))
         {
             // safearrayputelement failed - action required?
@@ -4315,6 +4378,13 @@ ThreeStateReturn checkForOverride(RexxThreadContext *context, VARIANT *pVariant,
                             if (ArrayClass2SafeArray(context, *pRxObject, pVariant, tmpVt) )
                             {
                                 converted = SuccessReturn;
+                            }
+                            else
+                            {
+                                // It raised an exception: going on with the
+                                // default conversion would raise another one
+                                // (5, from SafeArrayCreate) over it.
+                                converted = ExceptionReturn;
                             }
                         }
                     }
