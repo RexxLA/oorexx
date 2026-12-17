@@ -406,6 +406,10 @@ struct Sock : PeerCheck
     // the name's first address, these to the others (see "UDPSocket on a
     // name"). A socket's index is 0 for fd and k for listeners[k - 1].
     std::vector<sock_t> listeners;
+    // TCPServerSocket on every address where no socket takes IPv6 and IPv4
+    // (OpenBSD, DragonFly: server_listen): fd is IPv6's, listeners[0] IPv4's;
+    // a program sees one, but in handles.
+    bool everyPair = false;
     // where accept (one at a time) or receive (several may) looks first
     std::atomic<size_t> nextListener{0};
     // UDP on a name: once connected, the index of the socket the peer is
@@ -562,8 +566,13 @@ static void rememberPeer(Sock *s)
 // IP_SENDSRCADDR), which holds. Linux answers from the address given
 // (measured: the same test); Windows cannot be asked (see the tests'
 // everyAddressPairs).
+//
+// OpenBSD and DragonFly have no socket of both at all: IPV6_V6ONLY is always
+// 1 there (measured on OpenBSD 8.0; DragonFly 6.4's in6_pcb.c refuses a
+// mapped address). A TCPServerSocket on every address is two sockets there
+// too (server_listen, which asks the system).
 #if defined(__NetBSD__) || defined(__APPLE__) || defined(__FreeBSD__) || defined(__DragonFly__) || defined(__sun) \
-    || defined(OOSOCKETS_MCAST_SPLIT)
+    || defined(__OpenBSD__) || defined(OOSOCKETS_MCAST_SPLIT)
   #define MCAST_SPLIT 1
 #endif
 #if defined(MCAST_SPLIT) || defined(__FreeBSD__)
@@ -12985,7 +12994,10 @@ RexxMethod2(RexxArrayObject, sock_address, CSELF, cself, CSTRING, which)
         // on (P15: a name's), its localAddress first.
         RexxArrayObject all = context->NewArray(1 + s->listeners.size());
         std::vector<sock_t> fds(1, s->fd);
-        fds.insert(fds.end(), s->listeners.begin(), s->listeners.end());
+        if (!s->everyPair)                   // "::" alone, as where one socket takes both
+        {
+            fds.insert(fds.end(), s->listeners.begin(), s->listeners.end());
+        }
         for (sock_t fd : fds)
         {
             struct sockaddr_storage a;
@@ -13324,7 +13336,7 @@ static int bindOnEvery(const std::vector<Found> &found, int portNumber, int back
 }
 
 static RexxArrayObject listenOnEvery(RexxMethodContext *context, const std::vector<Found> &found, int portNumber,
-                                     int backlog)
+                                     int backlog, bool everyPair = false)
 {
     std::vector<sock_t> fds;
     int err = bindOnEvery(found, portNumber, backlog, false, fds);
@@ -13338,12 +13350,28 @@ static RexxArrayObject listenOnEvery(RexxMethodContext *context, const std::vect
     }
     Sock *s = new Sock(fds[0]);
     s->listeners.assign(fds.begin() + 1, fds.end());
+    s->everyPair = everyPair && fds.size() > 1;
     setCself(context, s);
     return statusResult(context, "OK");
 }
 
+// Whether a socket of IPv6 takes IPv4 too, once asked to (IPV6_V6ONLY 0):
+// OpenBSD and DragonFly have none that does.
+static bool takesIPv4(sock_t fd)
+{
+#ifdef OOSOCKETS_MCAST_SPLIT
+    (void)fd;
+    return false;
+#else
+    int only6 = 0;
+    socklen_type len = sizeof(only6);
+    return getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (char *)&only6, &len) != 0 || only6 == 0;
+#endif
+}
+
 // nListen(port, address, backlog): address "" means every address, IPv6
-// and IPv4 on one socket (IPv4 only where there is no IPv6).
+// and IPv4 on one socket (IPv4 only where there is no IPv6), or on two, on
+// one port, where no socket takes both.
 RexxMethod4(RexxArrayObject, server_listen, CSTRING, port, CSTRING, address, int, backlog, double, left)
 {
     if (backlog <= 0)
@@ -13364,6 +13392,28 @@ RexxMethod4(RexxArrayObject, server_listen, CSTRING, port, CSTRING, address, int
             sa.sin6_family = AF_INET6;
             sa.sin6_addr = in6addr_any;
             sa.sin6_port = htons((unsigned short)portNumber);
+            if (!takesIPv4(fd))
+            {
+                closesock(fd);
+                std::vector<Found> both(2);
+                both[0].family = AF_INET6;
+                both[0].len = sizeof(sa);
+                memcpy(&both[0].addr, &sa, sizeof(sa));
+                struct sockaddr_in any4;
+                memset(&any4, 0, sizeof(any4));
+                any4.sin_family = AF_INET;
+                any4.sin_addr.s_addr = htonl(INADDR_ANY);
+                any4.sin_port = sa.sin6_port;
+                both[1].family = AF_INET;
+                both[1].len = sizeof(any4);
+                memcpy(&both[1].addr, &any4, sizeof(any4));
+                for (Found &f : both)
+                {
+                    f.socktype = SOCK_STREAM;
+                    f.protocol = IPPROTO_TCP;
+                }
+                return listenOnEvery(context, both, portNumber, backlog, true);
+            }
             int err = bindAndListen(fd, (struct sockaddr *)&sa, sizeof(sa), backlog);
             if (err == 0)
             {
@@ -14645,7 +14695,7 @@ RexxMethod4(RexxArrayObject, udp_connect, CSELF, cself, CSTRING, host, CSTRING, 
         struct sockaddr none;
         memset(&none, 0, sizeof(none));
         none.sa_family = AF_UNSPEC;
-  #if defined(__NetBSD__) || defined(__APPLE__) || defined(__FreeBSD__) || defined(__DragonFly__)
+  #if defined(__NetBSD__) || defined(__APPLE__) || defined(__FreeBSD__) || defined(__DragonFly__) || defined(__OpenBSD__)
         none.sa_len = sizeof(none);
   #endif
         connect(v4 ? s->fd : s->helper, &none, sizeof(none));
@@ -14939,8 +14989,8 @@ RexxMethod5(RexxArrayObject, udp_send, CSELF, cself, RexxStringObject, data, CST
 }
 
 // What limits a Unix datagram (P16's (e), probes/unix-dgram-size/README.md):
-// the sender's SO_SNDBUF on Linux, macOS, NetBSD and OpenBSD, and on the
-// last three the receiver's SO_RCVBUF too (a datagram bigger than it is
+// the sender's SO_SNDBUF on Linux, DragonFly, macOS, NetBSD and OpenBSD, and
+// on the last three the receiver's SO_RCVBUF too (a datagram bigger than it is
 // ENOBUFS, as a full queue is: the sender cannot tell them apart). So there
 // a UnixDatagramSocket makes its receive buffer as large as the system takes
 // (Rony, 12/12/2026), and a send that the system finds too long
@@ -15073,7 +15123,7 @@ static bool unixWidenSend(sock_t fd, size_t size)
 // tells it with the datagram: Linux (SO_PASSCRED, SCM_CREDENTIALS: the
 // sender's real user id), FreeBSD (LOCAL_CREDS_PERSISTENT, SCM_CREDS2),
 // NetBSD (LOCAL_CREDS, SCM_CREDS), Solaris and illumos (SO_RECVUCRED,
-// SCM_UCRED). The real user id everywhere (Rony, 12/12/2026): the only one
+// SCM_UCRED), DragonFly (SO_PASSCRED, SCM_CREDS). The real user id everywhere (Rony, 12/12/2026): the only one
 // Linux tells with a datagram; the BSDs and Solaris tell both. A
 // connection's peer is its effective user id. macOS, OpenBSD and Windows
 // have no way: DGRAM_SENDER undefined.
@@ -15085,6 +15135,8 @@ static bool unixWidenSend(sock_t fd, size_t size)
   #define DGRAM_SENDER 1
 #elif defined(__sun) && defined(SO_RECVUCRED) && defined(SCM_UCRED)
   #define DGRAM_SENDER 1
+#elif defined(__DragonFly__) && defined(SO_PASSCRED) && defined(SCM_CREDS)
+  #define DGRAM_SENDER 1
 #endif
 
 // Asks the system to tell each datagram's sender on a UnixDatagramSocket's
@@ -15093,7 +15145,7 @@ static bool askForSenders(sock_t fd)
 {
 #ifdef DGRAM_SENDER
     int on = 1;
-  #if defined(__linux__)
+  #if defined(__linux__) || defined(__DragonFly__)
     return setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &on, sizeof(on)) == 0;
   #elif defined(__FreeBSD__)
     return setsockopt(fd, 0, LOCAL_CREDS_PERSISTENT, &on, sizeof(on)) == 0;
@@ -15168,6 +15220,15 @@ static long receiveWithSender(sock_t fd, std::vector<char> &buf, int flags, stru
             dest.senderPid = u.sc_pid > 0 ? (long long)u.sc_pid : -1;
             dest.senderHasUid = true;
             dest.senderUid = (unsigned long long)u.sc_uid;   // the real id
+        }
+  #elif defined(__DragonFly__)
+        if (c->cmsg_type == SCM_CREDS && c->cmsg_len >= CMSG_LEN(sizeof(struct cmsgcred)))
+        {
+            struct cmsgcred u;
+            memcpy(&u, CMSG_DATA(c), sizeof(u));
+            dest.senderPid = u.cmcred_pid > 0 ? (long long)u.cmcred_pid : -1;
+            dest.senderHasUid = true;
+            dest.senderUid = (unsigned long long)u.cmcred_uid;   // the real id
         }
   #else
         if (c->cmsg_type == SCM_UCRED)
@@ -16568,6 +16629,37 @@ static int handleKind(sock_t fd, HandleKind &k)
     memset(&peer, 0, sizeof(peer));
     socklen_type peerLen = sizeof(peer);
     k.connected = !k.listening && getpeername(fd, (struct sockaddr *)&peer, &peerLen) == 0;
+#ifdef __DragonFly__
+    // DragonFly 6.4 has no SO_ACCEPTCONN to read (ENOPROTOOPT: measured,
+    // probes/bsd/listening.c). A connect that cannot be says it: EOPNOTSUPP
+    // for a socket that listens, before anything else is looked at; another
+    // error, and the socket left as it was, for one that does not (TCP's
+    // refuses a group's address, AF_UNIX "/", which is no socket).
+    if (type == SOCK_STREAM && !k.listening && !k.connected)
+    {
+        struct sockaddr_storage no;
+        memset(&no, 0, sizeof(no));
+        socklen_type noLen;
+        if (k.family == AF_UNIX)
+        {
+            struct sockaddr_un *u = (struct sockaddr_un *)&no;
+            u->sun_family = AF_UNIX;
+            u->sun_path[0] = '/';
+            noLen = (socklen_type)(offsetof(struct sockaddr_un, sun_path) + 2);
+            u->sun_len = (unsigned char)noLen;
+        }
+        else
+        {
+            struct sockaddr_in *a = (struct sockaddr_in *)&no;
+            noLen = sizeof(*a);
+            a->sin_len = (unsigned char)noLen;
+            a->sin_family = AF_INET;
+            a->sin_port = htons(1);
+            a->sin_addr.s_addr = htonl(0xE0000001u);       // 224.0.0.1
+        }
+        k.listening = connect(fd, (struct sockaddr *)&no, noLen) != 0 && lastError() == EOPNOTSUPP;
+    }
+#endif
     if (k.family == AF_UNIX)
     {
         int port = 0;
@@ -16748,8 +16840,8 @@ RexxMethod1(RexxArrayObject, sock_detach, CSELF, cself)
 /* and port, in user space, so that the same code works on the three systems  */
 /* (none of them is relied on to hand each connected socket only its own      */
 /* datagrams). A server first answers a client with a cookie, so that a       */
-/* forged address costs it nothing (DTLS 1.2: DTLSv1_listen, stateless) or    */
-/* little (DTLS 1.3: see "the cookie of DTLS 1.3").                           */
+/* forged address costs it nothing (DTLS 1.2: DTLSv1_listen; DTLS 1.3: see    */
+/* "the cookie of DTLS 1.3").                                                 */
 /*                                                                            */
 /* Every SSL of an endpoint is used under the endpoint's lock. Whoever waits  */
 /* (receive, accept, a handshake) reads the socket for everybody: one waiter  */
@@ -16786,13 +16878,22 @@ struct DtlsConn : PeerCheck
     Dest src;                            // server on every address: where its client sent to (P26)
     bool restarted = false;              // PEER_CLOSED: the peer began anew
     bool fetching = false;               // the client's handshake waits for PeerCheck::fetch
-    Clock::time_point since;             // server, in DtlsEndpoint::waiting: from when,
-    std::string random;                  // its ClientHello's random,
-    bool answered = false;               // and whether something has been sent to it
+    std::string random;                  // server: its ClientHello's random
+    bool mute = false;                   // server: what OpenSSL sends goes to held
+    std::deque<std::string> held;        // instead (see "the cookie of DTLS 1.3")
 #ifdef _WIN32
     Sch *sch = nullptr;                  // the client's DTLS by Schannel, instead of ssl
 #endif
     DtlsConn() { memset(&peer, 0, sizeof(peer)); }
+};
+
+// A ClientHello of which not every datagram has come (DtlsEndpoint::parts).
+struct HelloParts
+{
+    std::string start;                   // the headers of its first record
+    size_t length = 0;                   // the message's
+    std::map<size_t, std::string> parts; // by their offset
+    Clock::time_point since;
 };
 
 struct DtlsEndpoint
@@ -16813,7 +16914,10 @@ struct DtlsEndpoint
     SSL_CTX *ctx = nullptr;
     std::map<std::string, DtlsConn *> conns;   // server: by peer
     std::deque<DtlsConn *> ready;              // server: past the cookie, not accepted
-    std::map<std::string, DtlsConn *> waiting; // server: DTLS 1.3's, the cookie not back yet
+    std::map<std::string, HelloParts> parts;   // server: ClientHellos not whole yet, by peer
+    std::deque<std::pair<std::string, Clock::time_point>> partsOrder;   // the oldest first
+    SSL_CTX *ctxBefore = nullptr;              // server: ctx until it was made again
+    Clock::time_point ctxSince;                // (dtls_server_renew), and when that was
     bool dtls13 = false;                       // server: it speaks DTLS 1.3,
     bool only13 = false;                       // and nothing else (a client of 1.2 is told)
     DtlsConn *client = nullptr;                // client: its connection
@@ -16904,10 +17008,6 @@ DtlsEndpoint::~DtlsEndpoint()
     {
         freeConn(c);
     }
-    for (auto &kv : waiting)
-    {
-        freeConn(kv.second);
-    }
     if (client != nullptr && !client->accepted)
     {
         freeConn(client);
@@ -16915,6 +17015,10 @@ DtlsEndpoint::~DtlsEndpoint()
     if (ctx != nullptr)
     {
         SSL_CTX_free(ctx);
+    }
+    if (ctxBefore != nullptr)
+    {
+        SSL_CTX_free(ctxBefore);
     }
     closeEndpointNow(this);
 }
@@ -16930,17 +17034,25 @@ static const size_t DTLS_MAX_DATA = 16384;
 static const size_t DTLS13_MAX_DATA = DTLS_MAX_DATA - 1;
 // A server keeps at most this many handshakes in progress.
 static const size_t DTLS_MAX_PENDING = 64;
-// And at most this many clients of DTLS 1.3 whose cookie has not come back
-// (some 100 KB each: measured, OpenSSL 4.1.1), each for this long at most.
-static const size_t DTLS_MAX_WAITING = 256;
-static const int DTLS_WAITING_MS = 10000;
+// And the datagrams of at most this many ClientHellos that are not whole yet,
+// each for this long at most: the others come right after the first.
+static const size_t DTLS_MAX_PARTS = 1024;
+static const int DTLS_PARTS_MS = 5000;
+// The largest ClientHello taken.
+static const size_t DTLS_MAX_HELLO = 16000;
+// A cookie made with the context before this one is good for this long.
+static const int DTLS_CTX_BEFORE_MS = 60000;
 
 /* ---- the BIO: a connection's datagrams --------------------------------------- */
 
-static int dtlsBioWrite(BIO *b, const char *data, int len)
+// Sends a datagram of c: len, or -1 and why in ioError.
+static int connWrite(DtlsConn *c, const char *data, int len)
 {
-    DtlsConn *c = (DtlsConn *)BIO_get_data(b);
-    BIO_clear_retry_flags(b);
+    if (c->mute)
+    {
+        c->held.push_back(std::string(data, (size_t)len));
+        return len;
+    }
     sock_t fd = epSocket(c->ep, c->at);      // a server's answer leaves from where its client came to
     if (fd == BAD_SOCKET)
     {
@@ -16954,7 +17066,6 @@ static int dtlsBioWrite(BIO *b, const char *data, int len)
                  : (long)send(fd, data, len, 0);
         if (n >= 0)
         {
-            c->answered = true;
             return len;
         }
         int e = lastError();
@@ -16969,6 +17080,12 @@ static int dtlsBioWrite(BIO *b, const char *data, int len)
         c->ioError = e;
         return -1;
     }
+}
+
+static int dtlsBioWrite(BIO *b, const char *data, int len)
+{
+    BIO_clear_retry_flags(b);
+    return connWrite((DtlsConn *)BIO_get_data(b), data, len);
 }
 
 static int dtlsBioRead(BIO *b, char *data, int len)
@@ -17043,13 +17160,14 @@ static BIO_METHOD *dtlsBioMethod()
     return method;
 }
 
-static DtlsConn *newConn(DtlsEndpoint *ep, const struct sockaddr_storage &peer, socklen_type peerLen)
+static DtlsConn *newConn(DtlsEndpoint *ep, const struct sockaddr_storage &peer, socklen_type peerLen,
+                         SSL_CTX *ctx = nullptr)
 {
     DtlsConn *c = new DtlsConn();
     c->ep = ep;
     memcpy(&c->peer, &peer, sizeof(peer));
     c->peerLen = peerLen;
-    c->ssl = SSL_new(ep->ctx);
+    c->ssl = SSL_new(ctx != nullptr ? ctx : ep->ctx);
     BIO *bio = BIO_new(dtlsBioMethod());
     BIO_set_data(bio, c);
     SSL_set_bio(c->ssl, bio, bio);
@@ -17835,6 +17953,18 @@ static bool isClientHello(const char *d, size_t n)
     return n > 13 && (unsigned char)d[0] == 22 && d[3] == 0 && d[4] == 0 && d[13] == 1;
 }
 
+// The random of a ClientHello (the same in the one without the cookie and in
+// the one with it), or "" if this is not its beginning.
+static std::string helloRandom(const char *d, size_t n)
+{
+    static const size_t at = 25 + 2;
+    if (!isClientHello(d, n) || n < at + 32 || d[19] != 0 || d[20] != 0 || d[21] != 0)
+    {
+        return "";
+    }
+    return std::string(d + at, 32);
+}
+
 static bool tooManyPending(DtlsEndpoint *ep)
 {
     size_t pending = 0;
@@ -17875,196 +18005,317 @@ static DtlsConn *listenFor(DtlsEndpoint *ep, const char *d, size_t n, const stru
         return nullptr;
     }
     c->wire.clear();
+    c->random = helloRandom(d, n);
     return c;
 }
 
 /* ---- the cookie of DTLS 1.3 (server) ------------------------------------------ */
 /* DTLSv1_listen cannot do DTLS 1.3 (OpenSSL 4.1's manual). Its cookie goes in a   */
 /* HelloRetryRequest, which SSL_do_handshake sends by itself with                 */
-/* SSL_OP_COOKIE_EXCHANGE, calling cookieMake and cookieCheck; but the same SSL    */
-/* must get both ClientHellos. (SSL_stateless does not take the second one over    */
-/* DTLS, and a usual ClientHello, with a post-quantum key share, comes in two      */
-/* datagrams: somebody must keep the first. SSL_new_listener, which reads the      */
-/* socket itself, keeps an SSL for each client too. Measured: probes/dtls13.)      */
-/* So such a client waits in DtlsEndpoint::waiting until its cookie comes back,    */
-/* and only then is it a connection, as DTLSv1_listen's. Until then it is sent     */
-/* nothing but the answer to what it sends (no timer of ours), the table has a     */
-/* limit, and the oldest leaves it for a new one: forged addresses cannot keep     */
-/* the others out by filling it.                                                   */
+/* SSL_OP_COOKIE_EXCHANGE, calling cookieMake and cookieCheck. The server keeps    */
+/* nothing of a client until its cookie is back, so that a flood of ClientHellos   */
+/* from forged addresses keeps nobody out (Rony, 16/12/2026; a table of the SSLs   */
+/* that wait, as SSL_new_listener's, did). So each ClientHello gets an SSL of its  */
+/* own. The first: the SSL answers it and is freed. The second, with the cookie:   */
+/* a fresh SSL would not take it (it waits for message 0, and this is message 1:   */
+/* why SSL_stateless does not work here), so it is first given the same            */
+/* ClientHello without its cookie, as message 0, and the HelloRetryRequest it      */
+/* answers is not sent. All that matters of the true first one is in the cookie,   */
+/* which OpenSSL signs: its hash, the group and the cipher chosen; OpenSSL takes   */
+/* the transcript from there. Measured: probes/dtls13.                             */
+/* A usual ClientHello, with a post-quantum key share, comes in two datagrams:     */
+/* the first is kept (its bytes) until the other one comes, right after it.        */
 
-// Whether a ClientHello may be of a client of DTLS 1.3: its supported_versions
-// says so, or not all of it is in this datagram. One that is whole and does
-// not offer DTLS 1.3 is DTLSv1_listen's.
-static bool maybeDtls13(const char *data, size_t n)
+static size_t be16(const std::string &s, size_t at)
 {
-    const unsigned char *d = (const unsigned char *)data;
-    auto u16 = [&](size_t at) { return ((size_t)d[at] << 8) | d[at + 1]; };
-    auto u24 = [&](size_t at) { return ((size_t)d[at] << 16) | ((size_t)d[at + 1] << 8) | d[at + 2]; };
-    if (n < 25)
+    return ((size_t)(unsigned char)s[at] << 8) | (unsigned char)s[at + 1];
+}
+
+static size_t be24(const std::string &s, size_t at)
+{
+    return ((size_t)(unsigned char)s[at] << 16) | be16(s, at + 1);
+}
+
+static void putBe(std::string &s, size_t at, size_t bytes, size_t value)
+{
+    for (size_t i = bytes; i > 0; i--, value >>= 8)
     {
-        return false;
+        s[at + i - 1] = (char)(value & 0xFF);
     }
-    size_t length = u24(14), offset = u24(19), here = u24(22);
-    if (offset != 0 || here != length)
+}
+
+// The bytes of a handshake record before its message's: the record's header
+// (13) and the message's (12).
+static const size_t HELLO_START = 25;
+
+// A ClientHello's datagram d: the whole ClientHello in hello, as one record;
+// false if some of it has still to come, or it is not one.
+static bool wholeHello(DtlsEndpoint *ep, const std::string &key, const std::string &d, std::string &hello)
+{
+    Clock::time_point now = Clock::now();
+    while (!ep->partsOrder.empty() &&
+           now - ep->partsOrder.front().second > std::chrono::milliseconds(DTLS_PARTS_MS))
     {
-        return offset + here <= length;      // a fragment
+        auto old = ep->parts.find(ep->partsOrder.front().first);
+        if (old != ep->parts.end() && old->second.since == ep->partsOrder.front().second)
+        {
+            ep->parts.erase(old);
+        }
+        ep->partsOrder.pop_front();
     }
-    size_t end = 25 + length;
-    size_t at = 25 + 2 + 32;                 // the version, the random
-    if (end > n)
+    // a datagram may hold several records
+    for (size_t at = 0; at + HELLO_START <= d.size();)
     {
-        return false;
-    }
-    if (at + 1 > end || (at += 1 + d[at]) + 1 > end ||          // the session id
-        (at += 1 + d[at]) + 2 > end ||                          // DTLS 1.2's cookie
-        (at += 2 + u16(at)) + 1 > end ||                        // the cipher suites
-        (at += 1 + d[at]) + 2 > end)                            // the compression methods
-    {
-        return false;
-    }
-    size_t last = at + 2 + u16(at);
-    at += 2;
-    if (last > end)
-    {
-        return false;
-    }
-    while (at + 4 <= last)
-    {
-        size_t type = u16(at), size = u16(at + 2);
-        at += 4;
-        if (at + size > last)
+        std::string start = d.substr(at, HELLO_START);
+        size_t record = be16(start, 11), length = be24(start, 14), offset = be24(start, 19), here = be24(start, 22);
+        if (!isClientHello(start.data(), start.size()) || at + 13 + record > d.size() || record != 12 + here ||
+            length > DTLS_MAX_HELLO || offset + here > length)
         {
             return false;
         }
-        if (type == 43)                      // supported_versions
+        std::string body = d.substr(at + HELLO_START, here);
+        at += 13 + record;
+        if (here == length)
         {
-            for (size_t v = at + 1; v + 2 <= at + size; v += 2)
+            hello = start + body;
+            return true;
+        }
+        auto it = ep->parts.find(key);
+        if (it != ep->parts.end() &&
+            (it->second.length != length || it->second.start.compare(17, 2, start, 17, 2) != 0))
+        {
+            ep->parts.erase(it);               // another ClientHello's
+            it = ep->parts.end();
+        }
+        if (it == ep->parts.end())
+        {
+            while (!ep->partsOrder.empty() && ep->parts.size() >= DTLS_MAX_PARTS)
             {
-                if (u16(v) == DTLS1_3_VERSION)
+                auto old = ep->parts.find(ep->partsOrder.front().first);
+                if (old != ep->parts.end() && old->second.since == ep->partsOrder.front().second)
                 {
-                    return true;
+                    ep->parts.erase(old);
                 }
+                ep->partsOrder.pop_front();
             }
-            return false;
+            it = ep->parts.insert(std::make_pair(key, HelloParts())).first;
+            it->second.start = start;
+            it->second.length = length;
+            it->second.since = now;
+            ep->partsOrder.push_back(std::make_pair(key, now));
         }
-        at += size;
+        HelloParts &h = it->second;
+        if (h.parts.size() < 64)
+        {
+            h.parts[offset] = body;
+        }
+        std::string all;
+        for (auto &kv : h.parts)
+        {
+            if (kv.first > all.size())
+            {
+                break;                         // what goes here has not come
+            }
+            if (kv.first + kv.second.size() > all.size())
+            {
+                all += kv.second.substr(all.size() - kv.first);
+            }
+        }
+        if (all.size() == length)
+        {
+            hello = h.start;
+            putBe(hello, 11, 2, 12 + length);
+            putBe(hello, 19, 3, 0);
+            putBe(hello, 22, 3, length);
+            hello += all;
+            ep->parts.erase(it);
+            return true;
+        }
     }
     return false;
 }
 
-// The random of a ClientHello (the same in the one without the cookie and in
-// the one with it), or "" if this is not its beginning.
-static std::string helloRandom(const char *d, size_t n)
+// Where the extensions of a whole ClientHello begin (after their length), and
+// where they end; false if it is not well formed.
+static bool helloExtensions(const std::string &h, size_t &at, size_t &end)
 {
-    static const size_t at = 25 + 2;
-    if (!isClientHello(d, n) || n < at + 32 || d[19] != 0 || d[20] != 0 || d[21] != 0)
+    size_t size = h.size();
+    at = HELLO_START + 2 + 32;                                  // the version, the random
+    if (at + 1 > size || (at += 1 + (unsigned char)h[at]) + 1 > size ||     // the session id
+        (at += 1 + (unsigned char)h[at]) + 2 > size ||          // DTLS 1.2's cookie
+        (at += 2 + be16(h, at)) + 1 > size ||                   // the cipher suites
+        (at += 1 + (unsigned char)h[at]) + 2 > size)            // the compression methods
     {
-        return "";
+        return false;
     }
-    return std::string(d + at, 32);
+    end = at + 2 + be16(h, at);
+    at += 2;
+    return end <= size;
 }
 
-// The clients that have waited too long leave the table.
-static void dropWaiting(DtlsEndpoint *ep)
+// What a whole ClientHello says: whether it offers DTLS 1.3, and whether it
+// carries DTLS 1.3's cookie. bare: the same one as the client's first message,
+// without its cookie (nor a session to resume, whose proof would not be good):
+// their types made ones that nobody has.
+static bool readHello(const std::string &h, bool &offers13, bool &cookie, std::string &bare)
 {
-    Clock::time_point before = Clock::now() - std::chrono::milliseconds(DTLS_WAITING_MS);
-    for (auto it = ep->waiting.begin(); it != ep->waiting.end();)
+    size_t at = 0, end = 0;
+    offers13 = cookie = false;
+    if (!helloExtensions(h, at, end))
     {
-        if (it->second->since < before)
-        {
-            freeConn(it->second);
-            it = ep->waiting.erase(it);
-        }
-        else
-        {
-            ++it;
-        }
+        return false;
     }
+    bare = h;
+    putBe(bare, 5, 6, 0);                                       // the record's number
+    putBe(bare, 17, 2, 0);                                      // the message's
+    size_t unknown = 0xFAFA;                                    // GREASE's (RFC 8701)
+    while (at + 4 <= end)
+    {
+        size_t type = be16(h, at), size = be16(h, at + 2);
+        if (at + 4 + size > end)
+        {
+            return false;
+        }
+        if (type == 43)                                         // supported_versions
+        {
+            for (size_t v = at + 5; v + 2 <= at + 4 + size; v += 2)
+            {
+                offers13 = offers13 || be16(h, v) == DTLS1_3_VERSION;
+            }
+        }
+        else if (type == 44 || type == 41)                      // cookie, pre_shared_key
+        {
+            cookie = cookie || type == 44;
+            putBe(bare, at, 2, unknown);
+            unknown = 0xEAEA;
+        }
+        at += 4 + size;
+    }
+    return true;
 }
 
-// A datagram of a client that may speak DTLS 1.3 and has no connection (or
-// begins anew). The connection, once its cookie is back, its handshake going
-// on (or failed: accept returns it all the same); else nullptr.
-static DtlsConn *cookieFor(DtlsEndpoint *ep, const char *d, size_t n, const struct sockaddr_storage &from,
-                           socklen_type fromLen, const std::string &key, size_t at, const Dest &dest)
+static DtlsConn *helloConn(DtlsEndpoint *ep, const std::string &hello, const struct sockaddr_storage &from,
+                           socklen_type fromLen, const std::string &key, size_t at, const Dest &dest, SSL_CTX *ctx)
+{
+    DtlsConn *c = newConn(ep, from, fromLen, ctx);
+    c->key = key;
+    c->at = at;
+    c->src = dest;
+    c->cookieDue = true;
+    c->random = helloRandom(hello.data(), hello.size());
+    SSL_set_accept_state(c->ssl);
+    return c;
+}
+
+// A whole ClientHello for a server that speaks DTLS 1.3. The connection, if
+// it has brought the right cookie, its handshake going on (or failed: accept
+// returns it all the same); else nullptr, the client answered.
+static DtlsConn *cookieFor(DtlsEndpoint *ep, const std::string &hello, bool cookie, const std::string &bare,
+                           const struct sockaddr_storage &from, socklen_type fromLen, const std::string &key,
+                           size_t at, const Dest &dest)
 {
     if (tooManyPending(ep))
     {
         return nullptr;
     }
-    DtlsConn *c;
-    std::string random = helloRandom(d, n);
-    auto it = ep->waiting.find(key);
-    bool first = !random.empty() && d[17] == 0 && d[18] == 0;     // message_seq 0: without the cookie
-    if (it != ep->waiting.end() && !random.empty() &&
-        ((!it->second->random.empty() && it->second->random != random) || (first && it->second->answered)))
+    if (!cookie)
     {
-        // Another ClientHello: another client on that port, or the same one,
-        // restarted. Or the same one again, our answer lost: OpenSSL would
-        // send it again only once its own timer (1 s) has expired, and the
-        // client's may be a little earlier; so, from the beginning (a cookie
-        // sent before is still good: all it takes is in it).
-        freeConn(it->second);
-        ep->waiting.erase(it);
-        it = ep->waiting.end();
+        DtlsConn *c = helloConn(ep, hello, from, fromLen, key, at, dest, ep->ctx);
+        c->wire.push_back(hello);
+        driveConn(ep, c);                    // the cookie goes out; or an alert
+        freeConn(c);
+        return nullptr;
     }
-    if (it != ep->waiting.end())
+    if (ep->ctxBefore != nullptr && Clock::now() - ep->ctxSince > std::chrono::milliseconds(DTLS_CTX_BEFORE_MS))
     {
-        c = it->second;
+        SSL_CTX_free(ep->ctxBefore);
+        ep->ctxBefore = nullptr;
     }
-    else
+    std::deque<std::string> refusal;
+    for (SSL_CTX *ctx : {ep->ctx, ep->ctxBefore})
     {
-        dropWaiting(ep);
-        if (ep->waiting.size() >= DTLS_MAX_WAITING)
+        if (ctx == nullptr)
         {
-            auto oldest = ep->waiting.begin();
-            for (auto w = ep->waiting.begin(); w != ep->waiting.end(); ++w)
-            {
-                if (w->second->since < oldest->second->since)
-                {
-                    oldest = w;
-                }
-            }
-            freeConn(oldest->second);
-            ep->waiting.erase(oldest);
+            continue;
         }
-        c = newConn(ep, from, fromLen);
-        c->key = key;
-        c->at = at;
-        c->src = dest;
-        c->since = Clock::now();
-        c->cookieDue = true;
-        SSL_set_accept_state(c->ssl);
-        ep->waiting[key] = c;
+        DtlsConn *c = helloConn(ep, hello, from, fromLen, key, at, dest, ctx);
+        c->mute = true;
+        c->wire.push_back(bare);
+        driveConn(ep, c);
+        c->held.clear();                     // the HelloRetryRequest: the client has it
+        if (c->state == DtlsConn::HANDSHAKING)
+        {
+            std::string second = hello;
+            if (be24(second, 8) == 0)
+            {
+                putBe(second, 8, 3, 1);      // after bare's
+            }
+            c->wire.push_back(second);
+            driveConn(ep, c);
+        }
+        c->mute = false;
+        if (!c->cookieDue)
+        {
+            for (const std::string &d : c->held)
+            {
+                connWrite(c, d.data(), (int)d.size());
+            }
+            c->held.clear();
+            return c;
+        }
+        if (refusal.empty())
+        {
+            refusal.swap(c->held);
+        }
+        freeConn(c);
     }
-    if (c->random.empty())
+    // Not a cookie of ours, or one too old: the client is told.
+    if (!refusal.empty())
     {
-        c->random = random;
-    }
-    c->wire.push_back(std::string(d, n));
-    driveConn(ep, c);
-    if (!c->cookieDue)
-    {
-        ep->waiting.erase(key);
-        return c;
-    }
-    if (c->state != DtlsConn::HANDSHAKING)
-    {
-        ep->waiting.erase(key);              // not a client: nobody is told
+        DtlsConn *c = helloConn(ep, hello, from, fromLen, key, at, dest, ep->ctx);
+        connWrite(c, refusal.back().data(), (int)refusal.back().size());
         freeConn(c);
     }
     return nullptr;
 }
 
-// A datagram that begins a connection, or goes on beginning one.
+// A ClientHello's datagram, of a peer without a connection, or of one that
+// begins anew: before is the connection it has. A new connection, once its
+// cookie is back, its handshake going on.
 static DtlsConn *beginFor(DtlsEndpoint *ep, const char *d, size_t n, const struct sockaddr_storage &from,
-                          socklen_type fromLen, const std::string &key, size_t at, const Dest &dest)
+                          socklen_type fromLen, const std::string &key, size_t at, const Dest &dest,
+                          const DtlsConn *before)
 {
-    if (ep->dtls13 && (ep->waiting.count(key) != 0 || (isClientHello(d, n) && (ep->only13 || maybeDtls13(d, n)))))
+    if (!isClientHello(d, n))
     {
-        return cookieFor(ep, d, n, from, fromLen, key, at, dest);
+        return nullptr;
     }
-    DtlsConn *fresh = listenFor(ep, d, n, from, fromLen, key, at, dest);
+    std::string hello(d, n);
+    bool offers13 = false, cookie = false;
+    std::string bare;
+    if (ep->dtls13 && !wholeHello(ep, key, std::string(d, n), hello))
+    {
+        return nullptr;
+    }
+    // The one before's ClientHello, late or sent twice by the network: not a
+    // new client.
+    std::string random = helloRandom(hello.data(), hello.size());
+    if (before != nullptr && !random.empty() && random == before->random)
+    {
+        return nullptr;
+    }
+    if (ep->dtls13)
+    {
+        if (!readHello(hello, offers13, cookie, bare))
+        {
+            return nullptr;
+        }
+        if (offers13 || ep->only13)
+        {
+            return cookieFor(ep, hello, cookie, bare, from, fromLen, key, at, dest);
+        }
+    }
+    DtlsConn *fresh = listenFor(ep, hello.data(), hello.size(), from, fromLen, key, at, dest);
     if (fresh != nullptr)
     {
         driveConn(ep, fresh);
@@ -18107,7 +18358,7 @@ static void dispatch(DtlsEndpoint *ep, const char *d, size_t n, const struct soc
         {
             // The peer begins anew (it was restarted, say): once it has the
             // cookie, the old connection is over.
-            DtlsConn *fresh = beginFor(ep, d, n, from, fromLen, key, at, dest);
+            DtlsConn *fresh = beginFor(ep, d, n, from, fromLen, key, at, dest, c);
             if (fresh == nullptr)
             {
                 return;
@@ -18139,7 +18390,7 @@ static void dispatch(DtlsEndpoint *ep, const char *d, size_t n, const struct soc
         }
         return;
     }
-    DtlsConn *fresh = beginFor(ep, d, n, from, fromLen, key, at, dest);
+    DtlsConn *fresh = beginFor(ep, d, n, from, fromLen, key, at, dest, nullptr);
     if (fresh != nullptr)
     {
         if (fresh->state != DtlsConn::FAILED)
@@ -18229,7 +18480,6 @@ static int dtlsTimers(DtlsEndpoint *ep)
     std::vector<DtlsConn *> all;
     if (ep->server)
     {
-        dropWaiting(ep);
         for (auto &kv : ep->conns)
         {
             all.push_back(kv.second);
@@ -18983,8 +19233,10 @@ RexxMethod2(RexxArrayObject, dtls_server_renew, CSELF, cself, RexxArrayObject, s
     }
     DtlsEndpoint *ep = h->ep.get();
     std::lock_guard<std::mutex> guard(ep->mu);
-    SSL_CTX *old = ep->ctx;
-    ep->ctx = ctx;                     // the connections made hold their own reference
+    SSL_CTX *old = ep->ctxBefore;
+    ep->ctxBefore = ep->ctx;           // the connections made hold their own reference; the
+    ep->ctxSince = Clock::now();       // cookies on their way were made with it
+    ep->ctx = ctx;
     ep->dtls13 = has13 && t.maxVersion != "1.2";
     ep->only13 = minProto == DTLS1_3_VERSION;
     if (old != nullptr)
@@ -21018,7 +21270,7 @@ RexxMethod1(RexxArrayObject, unix_dgram_disconnect, CSELF, cself)
 /* Of a connected UnixSocket: the peer's process (its id) and its user, as    */
 /* the system tells them, from the time of the connection: Linux and OpenBSD  */
 /* SO_PEERCRED; macOS getpeereid and LOCAL_PEERPID; FreeBSD and DragonFly     */
-/* LOCAL_PEERCRED (the process from FreeBSD 13 on); NetBSD LOCAL_PEEREID;     */
+/* LOCAL_PEERCRED (the process from FreeBSD 13 on only); NetBSD LOCAL_PEEREID;*/
 /* Solaris and illumos getpeerucred; Windows SIO_AF_UNIX_GETPEERPID, and the  */
 /* user of that process (its token: a peer of another user may refuse it).    */
 /* A user's id is a number (uid) on Unix, a SID ("S-1-5-21-...") on Windows;  */
