@@ -4824,15 +4824,16 @@ halted:
 
 /** handle: the system's socket, a whole number (a file descriptor; on
     Windows, a SOCKET); .nil once closed. Of a UDPSocket on a name with
-    several addresses, or a MulticastSocket in two (NetBSD), the first
-    one's: see handles. */
+    several addresses, or one on every address in two (NetBSD, macOS,
+    FreeBSD, DragonFly, Solaris, illumos), the first one's: see handles. */
 ::method handle unguarded
   h = self~nHandles
   if h~items == 0 then return .nil
   return h[1]
 
 /** handles: an Array of the system's sockets: one, or one for each address
-    of a name (or two, on NetBSD, for every address); empty once closed. */
+    of a name (or two for every address on NetBSD, macOS, FreeBSD,
+    DragonFly, Solaris and illumos); empty once closed. */
 ::method handles unguarded
   return self~nHandles
 
@@ -5439,7 +5440,7 @@ halted:
 /*============================================================================*/
 
 /* new(host, port [, options [, connectTimeout]]): a UDP socket that
-   sends to host and port only, and makes the DTLS handshake (DTLS 1.2).
+   sends to host and port only, and makes the DTLS handshake (DTLS 1.3 or 1.2).
    As for TLSSocket, the server's certificate must be good for host: the
    system decides, unless options (a TLSOptions) trust certificates
    explicitly. connectTimeout, in seconds, bounds the handshake (DTLS sends
@@ -5452,7 +5453,7 @@ halted:
    s~close                                  -- tells the server (close_notify)
 
    Like a UDPSocket, not a stream: each send is one datagram (up to 16,384
-   bytes), which arrives whole or not at all, and in any order. Every error
+   bytes, 16,383 with DTLS 1.3), which arrives whole or not at all, and in any order. Every error
    is a SYNTAX condition, 48.4: "TLS error: certificate has expired
    (localhost, port 4433)", "TLS error: the peer closed the connection
    (localhost, port 4433)" once the server has closed it.          */
@@ -5713,7 +5714,7 @@ halted:
 ::method secure unguarded
   return .true
 
-/** The protocol in use ("DTLSv1.2"). On a client a DTLSServerSocket
+/** The protocol in use ("DTLSv1.3", "DTLSv1.2"). On a client a DTLSServerSocket
     accepted, waits for its handshake to end, as peerCertificate does (at
     most receiveTimeout; a failed handshake is a SYNTAX condition, 48.4). */
 ::method protocol unguarded
@@ -6091,7 +6092,8 @@ halted:
 
 /** handle: the system's socket the server receives on, a whole number;
     .nil once closed. On a name with several addresses, or on every address
-    on NetBSD, the first one's: see handles. */
+    on NetBSD, macOS, FreeBSD, DragonFly, Solaris and illumos, the first
+    one's: see handles. */
 ::method handle unguarded
   h = self~nHandles
   if h~items == 0 then return .nil
