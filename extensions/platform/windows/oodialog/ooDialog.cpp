@@ -188,8 +188,8 @@ bool loadResourceDLL(pCPlainBaseDialog pcpbd, CSTRING library)
     pcpbd->hInstance = LoadLibrary(library);
     if ( ! pcpbd->hInstance )
     {
-        CHAR msg[256];
-        sprintf(msg,
+        CHAR msg[MAX_LIBRARYNAME + 256];
+        snprintf(msg, sizeof(msg),
                 "Failed to load Dynamic Link Library (resource DLL.)\n"
                 "  Windows System Error Code:\t%d\n"
                 "  File name:\t\t%s\n", GetLastError(), library);
@@ -3107,10 +3107,10 @@ RexxMethod2(RexxObjectPtr, pbdlg_new_cls, ARGLIST, args, SUPER, superClass)
     if ( CountDialogs >= MAXDIALOGS )
     {
         char buf[128];
-        _snprintf(buf, sizeof(buf),
-                  "The number of active dialogs has\n"
-                  "reached the maximum (%d) allowed\n\n"
-                  "No more dialogs can be instantiated", MAXDIALOGS);
+        snprintf(buf, sizeof(buf),
+                 "The number of active dialogs has\n"
+                 "reached the maximum (%d) allowed\n\n"
+                 "No more dialogs can be instantiated", MAXDIALOGS);
         MessageBox(NULL, buf, "ooDialog Error", MB_OK | MB_ICONHAND | MB_SYSTEMMODAL);
 
         RexxClassObject proxyClass = rxGetContextClass(context, "DIALOGPROXY");
