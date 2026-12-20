@@ -56,7 +56,7 @@
    awaited).
 
    s = .TLSSocket~new("www.example.com", 443)   -- certificate verified
-   srv = .TLSServerSocket~new(9999, .TLSOptions~new~certificate("srv.p12", "pw"))
+   srv = .TLSServerSocket~new(9999, .TLSOptions~new~~certificate("srv.p12", "pw"))
 
    u = .UDPSocket~new                      -- UDP: datagrams, not a stream
    u~send("ping", "localhost", 5000)
@@ -722,7 +722,7 @@ halted:
         self~stopped("TIMEOUT")
       end
       otherwise
-        sent = .false; failure = ("ERROR:" || r[3] r[2])~strip
+        sent = .false; failure = errorDescription(r)
         self~failedWith(r)
     end
   end
@@ -1074,7 +1074,7 @@ bad:
   finally
     self~leaveRead
   end
-  return self
+  return
 halted:
   raise propagate
 
@@ -1334,7 +1334,7 @@ halted:
   end
   if r[1] == "OK" then do
     tls = .true
-    return self
+    return
   end
   self~nClose; closed = .true; st = "UNKNOWN"; desc = "UNKNOWN:"
   if r[1] == "TIMEOUT" then
@@ -1723,8 +1723,8 @@ halted:
 -- A read found nothing more: the end of the stream, or, if it had not come,
 -- the socket closed by this program.
 ::method endOfStream private unguarded
-  expose atEnd closed
-  if closed, \atEnd then self~stopped("closed")
+  expose closed
+  if closed then self~stopped("closed")        -- whatever came before (Rony, 19/12/2026)
   else self~stopped("EOF")
 
 -- The state after a read or a write that could not go on: why is "EOF",
@@ -1778,7 +1778,7 @@ halted:
     self~stopped("closed")
     return
   end
-  st = "ERROR"; desc = ("ERROR:" || r[3] r[2])~strip
+  st = "ERROR"; desc = errorDescription(r)
   self~failedWith(r)
 
 -- A server's read, write or handshake that answers "REVOCATION" waits for
@@ -2206,7 +2206,7 @@ halted:
   select case r[1]
     when "OK" then return r[2]
     when "UNKNOWN" then
-      raise syntax 88.917 array("name", "must be an index of .TCPSocket~options; found" name)
+      raise syntax 88.917 array("name", "must be an index of ."classShown(self)"~options; found" name)
     when "READONLY" then
       raise syntax 88.936 array(name)
     when "BOOLEAN" then
@@ -2347,7 +2347,7 @@ halted:
 /* TLSOptions: optional settings for TLS                                      */
 /*============================================================================*/
 
-/*   opts = .TLSOptions~new~trust("mySrv.pem")
+/*   opts = .TLSOptions~new~~trust("mySrv.pem")
      s = .TLSSocket~new("localhost", 9999, opts)
 
    Nothing in it turns verification off. One TLSOptions says the same for
@@ -2357,6 +2357,9 @@ halted:
    that asks for one); clientCertificate, whether a server asks; pin, the
    server's certificate a client insists on; revocationList, the lists the
    peer's chain is checked against.
+
+   No method that sets something returns a value: "~~" sets several things
+   in one instruction (Rony, 19/12/2026).
 
    Every file a TLSOptions names (trust's, certificate's, revocationList's)
    is read again when it changes: at a handshake, at most once a second,
@@ -2440,11 +2443,10 @@ halted:
 /** trust(file [, password]): trusts the certificates in file (PEM, DER, or
     a PKCS#12 keystore with its password, as Java's keytool makes them),
     and from then on only the certificates trusted so: the system's roots
-    no longer count. May be called more than once. Returns the TLSOptions.
-    A file that cannot be used is a SYNTAX condition, 48.4. For a client,
-    the certificates its server's is checked with; for a server that asks
-    its clients for a certificate (clientCertificate), those theirs are
-    checked with. */
+    no longer count. May be called more than once. A file that cannot be
+    used is a SYNTAX condition, 48.4. For a client, the certificates its
+    server's is checked with; for a server that asks its clients for a
+    certificate (clientCertificate), those theirs are checked with. */
 ::method trust
   expose trusts version
   use strict arg file, password = ""
@@ -2457,14 +2459,13 @@ halted:
   call fileRead e
   trusts~append(e)
   version += 1
-  return self
 
 /** certificate(file [, password [, names [, response]]]): this end's
     certificate and its private key, in file: a PKCS#12 keystore with its
     password (as keytool makes them), or PEM with both. What a TLSServerSocket presents
     to its clients; and what a client (TLSSocket, startTLS, DTLSSocket)
-    presents to a server that asks for one (mutual TLS). Returns the
-    TLSOptions. A file that cannot be used is a SYNTAX condition, 48.4.
+    presents to a server that asks for one (mutual TLS). A file
+    that cannot be used is a SYNTAX condition, 48.4.
     A server may be given several, each for the names in names (a string,
     or an array of them; "*.example.org" is any one label before
     example.org); without names, the DNS names among the certificate's own
@@ -2555,7 +2556,6 @@ halted:
   end
   identities~append(e)
   version += 1
-  return self
 
 -- Reads a certificate's file into e (its bytes, the certificate, the names
 -- it is for): "" if it can be used, else why not (e unchanged).
@@ -2811,8 +2811,7 @@ halted:
     certificate's subject, serial, reason, date and place in the chain as
     the condition's additional items 7 to 11); so does a list that covers
     a certificate and has expired, or whose signature does not verify. May
-    be called more than once. Returns the TLSOptions. A file that cannot
-    be used, a list that has already expired, or a list whose issuer's
+    be called more than once. A file that cannot be used, a list that has already expired, or a list whose issuer's
     certificate is already there (in the list's file, or trusted before)
     and does not verify its signature, is a SYNTAX condition, 48.4. */
 ::method revocationList
@@ -2835,7 +2834,6 @@ halted:
   end
   lists~append(e)
   version += 1
-  return self
 
 /** revocationLists: the RevocationList objects in use, an Array (for each
     file, those last read well). */
@@ -3016,7 +3014,7 @@ halted:
     this SHA-256 fingerprint (64 hexadecimal digits, as Certificate's
     fingerprint; colons and blanks between them are allowed), besides
     verifying it as ever. May be called more than once: any of those
-    pinned will do. Returns the TLSOptions. A server cannot pin: it trusts
+    pinned will do. A server cannot pin: it trusts
     its clients' certificates themselves (trust). */
 ::method pin
   expose pins
@@ -3025,7 +3023,6 @@ halted:
   if f~length \== 64 | \f~dataType("X") then
     raise syntax 88.917 array("fingerprint", "must be a SHA-256 fingerprint, 64 hexadecimal digits; found" fingerprint)
   pins~append(f)
-  return self
 
 /** The fingerprints pinned, as an array (a copy). */
 ::method pins
@@ -3455,7 +3452,7 @@ notOne:
      say l~nextUpdate       -- a .DateTime, UTC (.nil if the list has none)
      say l~count            -- how many certificates it names
      say l~isRevoked("0A1B2C")
-     o = .TLSOptions~new~revocationList(l)
+     o = .TLSOptions~new~~revocationList(l)
 
    Its header is read here, in Rexx, as Certificate's fields are; its
    entries by ooSockets' native layer, once (a list of 100,000 entries in
@@ -6399,7 +6396,7 @@ halted:
    raise a SYNTAX condition, 48.4 ("TLS error: handshake failed: ...");
    the server goes on.
 
-   srv = .DTLSServerSocket~new(4433, .TLSOptions~new~certificate("server.p12", "secret"))
+   srv = .DTLSServerSocket~new(4433, .TLSOptions~new~~certificate("server.p12", "secret"))
    c = srv~accept                           -- a .DTLSSocket
    d = c~receive
    c~send(d~data~upper)                     -- the answer, to that client */
@@ -6793,6 +6790,37 @@ halted:
 halted:
   raise propagate
 
+/** isReachable(host [, timeout]) (P12; Rony, 18/12/2026): .true as soon as
+    one of the host's addresses answers an ICMP echo, as ping's; .false when
+    none has in timeout seconds (5 if it is not given, or .nil), the lookup
+    included: no answer, which is not "switched off", since many firewalls
+    drop echoes. All the addresses are asked at once, once a second. Where
+    the program may not send an echo, the system's own ping does; where
+    there is none that can, a TCP connection to port 7 is tried, and only its
+    answer counts (connected or refused: .true), if nobody's address, asked
+    too, stays silent; otherwise 48.3 "cannot send an echo here". An unknown
+    host: 48.3, as resolve. */
+::method isReachable class unguarded
+  signal on halt name halted
+  use strict arg host, timeout = 5
+  if timeout == .nil then timeout = 5
+  timeout = checkTimeAbove0(timeout, "timeout")
+  numeric digits 20
+  started = .DateTime~new~fullDate
+  echoes = .Echoes~new
+  addresses = self~resolve(host, timeout)
+  left = timeout - (.DateTime~new~fullDate - started) / 1000000
+  echoes~nStart(addresses, min(timeout, max(left, 0.001)))
+  do until r[1] \== "AGAIN"
+    r = echoes~nWait
+  end
+  echoes~nEnd
+  if r[1] == "ERROR" then self~raiseLookup(r, host)
+  return r[1] == "YES"
+halted:
+  if var("echoes") then echoes~nEnd
+  raise propagate
+
 ::method nDnsSetup class private unguarded external "LIBRARY oosockets network_dns_setup"
 
 /** nameServers: an Array of the name servers lookup asks, in the order it
@@ -6853,12 +6881,7 @@ halted:
 ::attribute nameServerTimeout set class unguarded
   expose serverTimeout
   use strict arg value
-  if value \== .nil then do
-    -- one rule for 0 and below (Rony, 10/12/2026)
-    if value~isA(.String), value~dataType("N"), value <= 0 then
-      raise syntax 88.917 array("nameServerTimeout", "must be .nil or a number of seconds above 0; found" value)
-    value = checkTimeout(value, "Network~nameServerTimeout=", "value")
-  end
+  if value \== .nil then value = checkTimeAbove0(value, "nameServerTimeout")
   serverTimeout = value
 
 /** nameServerAttempts: the rounds lookup makes of its name servers, each
@@ -7169,6 +7192,15 @@ halted:
 halted:
   raise propagate
 
+
+-- The echoes of one isReachable (see "Is a host reachable?" in
+-- oosockets.cpp): their sockets, and the children that run ping.
+::class Echoes private
+::method nStart external "LIBRARY oosockets echo_start"
+::method nWait  external "LIBRARY oosockets echo_wait"
+::method nEnd   external "LIBRARY oosockets echo_end"
+::method uninit
+  self~nEnd
 
 /*============================================================================*/
 /* NetworkInterface: one of this machine's interfaces (Network~interfaces)    */
@@ -8432,6 +8464,14 @@ halted:
   end
   return n
 
+-- A stream's description after a failure, r a result of the native layer's: for
+-- TLS's the same on every system; the error's own name is in failure.
+::routine errorDescription
+  use arg r
+  if r[6] == "TLS" then return "ERROR:TLS" r[2]
+  return ("ERROR:" || r[3] r[2])~strip
+
+-- The kind of a failure (Rony's R7), a word the same on every system.
 ::routine failureKind
   use arg text, name, layer
   select
@@ -8996,6 +9036,32 @@ halted:
     raise syntax 88.917 array(argumentName(who, what), "must be .nil or a number of seconds; found" value)
   if value < 0 then
     raise syntax 88.925 array(argumentName(who, what), value)
+  return value
+
+-- The name of a socket's class as the documentation writes it (a class's id
+-- is in capitals); of a program's own subclass, the one it comes from.
+::routine classShown
+  use arg socket
+  names = "TCPSocket TLSSocket UnixSocket TCPServerSocket TLSServerSocket UnixServerSocket UDPSocket" -
+          "UnixDatagramSocket MulticastSocket DTLSSocket DTLSServerSocket"
+  class = socket~class
+  loop while class \== .nil
+    do name over names~makeArray(" ")
+      if class == .context~package~findClass(name) then return name
+    end
+    class = class~superClass
+  end
+  return socket~class~id
+
+-- A time that cannot be 0 either: one rule for all that is not a number
+-- above 0 (Rony, 10 and 20/12/2026).
+::routine checkTimeAbove0
+  use arg value, what
+  ok = value~isA(.String)
+  if ok then ok = value~dataType("N")
+  if ok then ok = value > 0
+  if \ok then
+    raise syntax 88.917 array(what, "must be .nil or a number of seconds above 0; found" value)
   return value
 
 -- The name of the argument a check is about, for 88.9xx: what, or, when
