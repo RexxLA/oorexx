@@ -466,6 +466,9 @@ void StreamInfo::checkStreamType()
                 binaryRecordLength = size64 <= SIZE_MAX ? (size_t)size64 : 0;
                 if (binaryRecordLength == 0)
                 {
+                    // the open fails, so don't leave the stream open: all
+                    // record operations divide by the record length
+                    close();
                     // raise an exception for this
                     raiseException(Rexx_Error_Incorrect_method);
                 }
@@ -570,8 +573,10 @@ const char *StreamInfo::openStd(const char *options)
        append = 1;
    }
 
-   // check to see if buffering is allowed.
-   if (options != NULL && hasNoBufferOption(options))
+   // check to see if buffering is allowed.  Never buffer STDOUT and STDERR:
+   // other stream objects, SAY and TRACE write to the same file, so the output
+   // would get out of order, or be lost when the program ends.
+   if (!read_only || (options != NULL && hasNoBufferOption(options)))
    {
        nobuffer = 1;
    }
@@ -953,17 +958,21 @@ void StreamInfo::writeSetup()
     /* do the open                       */
     /* reset to a ready state            */
     state = StreamReady;
-    /* get the current stream position   */
-    int64_t tell_position;
-    fileInfo.getPosition(tell_position);
-    /* at the correct position?          */
-    if (tell_position != -1 && (charWritePosition - 1) != tell_position)
+    // a transient stream (e.g. a FIFO) has no position we could go to
+    if (!fileInfo.isTransient())
     {
-        // not opened for append?
-        if (!append)
+        /* get the current stream position   */
+        int64_t tell_position;
+        fileInfo.getPosition(tell_position);
+        /* at the correct position?          */
+        if (tell_position != -1 && (charWritePosition - 1) != tell_position)
         {
-            /* set stream back to write position */
-            setPosition(charWritePosition, charWritePosition);
+            // not opened for append?
+            if (!append)
+            {
+                /* set stream back to write position */
+                setPosition(charWritePosition, charWritePosition);
+            }
         }
     }
 }
@@ -2505,7 +2514,8 @@ const char *StreamInfo::streamOpen(const char *options)
         // (never if opened for READ only: this would create the stream)
         if (write_only || (fileInfo.isDevice() && !read_only))
         {
-            if (!open(WR_CREAT, RX_S_IWRITE, shared))
+            // still appending, or replacing the file, if that was asked for
+            if (!open(WR_CREAT | (oflag & (RX_O_APPEND | RX_O_TRUNC)), RX_S_IWRITE, shared))
             {
                 char work[32];
 
