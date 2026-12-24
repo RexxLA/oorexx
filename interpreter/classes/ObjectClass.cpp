@@ -190,6 +190,11 @@ bool RexxInternalObject::isEqual(RexxInternalObject *other)
     {
         ProtectedObject result;
         ((RexxObject *)this)->sendMessage(GlobalNames::STRICT_EQUAL, (RexxObject *)other, result);
+        // the result is required
+        if (result.isNull())
+        {
+            reportException(Error_No_result_object_message, GlobalNames::STRICT_EQUAL);
+        }
         return result->truthValue(Error_Logical_value_method);
     }
 }
@@ -2692,6 +2697,14 @@ RexxObject *RexxObject::newRexx(RexxObject **arguments, size_t argCount)
     // will be touching the wrong data.  Use the classThis pointer for calling
     // any methods on this object from this method.
     RexxClass *classThis = (RexxClass *)this;
+
+    // the built-in classes with instances of their own kind have their own
+    // NEW method.  A message with a scope override can bypass it, but the
+    // plain object created here can't be an instance of one of them.
+    if (classThis->getInstanceBehaviour()->getClassType() != T_Object)
+    {
+        reportException(Error_Unsupported_new_method, classThis->getId());
+    }
 
     RexxObject *newObj =  new RexxObject;
     ProtectedObject p(newObj);
