@@ -111,6 +111,7 @@
 ::method nStartTLS private external "LIBRARY oosockets socket_starttls"
 ::method nStartTLSServer private external "LIBRARY oosockets socket_starttls_server"
 ::method nThroughTLS private external "LIBRARY oosockets socket_through_tls"
+::method nThroughMessages private external "LIBRARY oosockets socket_through_messages"
 ::method nHeld private unguarded external "LIBRARY oosockets socket_held"
 ::method nTLSInfo  private unguarded external "LIBRARY oosockets socket_tlsinfo"
 ::method nPeerCertificates private unguarded external "LIBRARY oosockets socket_peer_certificates"
@@ -552,18 +553,20 @@ halted:
     return .array~of("the proxy closed the connection between NTLM's two steps", "EOF", 0)
   return why
 
--- Negotiate and NTLM (proxyauth.h): what the steps need, for route's proxy
--- and its user, or for the one who is logged on.
+-- Negotiate, NTLM and SOCKS5's Kerberos (proxyauth.h): what the steps need,
+-- for route's proxy and its user, or for the one who is logged on. service,
+-- the proxy's name for Kerberos.
 ::method startLogon private
   expose logon proxyDers
-  use arg route, kind
+  use arg route, kind, service = (.Network~proxyService)
+  if service == .nil then service = "HTTP"
   self~endLogon
   user = route~proxy~user; domain = ""
   if user \== .nil, user~pos("\") > 0 then parse var user domain "\" user
   host = .Network~toASCII(route~proxy~host)~strip("T", ".")
   certificate = ""
   if route~proxy~scheme == "https", proxyDers~items > 0 then certificate = proxyDers[1]
-  logon = self~nLogonStart(kind, host, user, domain, route~password, certificate)
+  logon = self~nLogonStart(kind, host, user, domain, route~password, certificate, service)
   if logon == .nil then do
     drop logon
     raise syntax (errorCode(self)) additional (failureItems("the system gives no random numbers (" || -
@@ -577,8 +580,9 @@ halted:
   drop logon
   self~nLogonEnd(pointer)
 
--- A step: an Array, "DONE" or "MORE" and the token to send; "NO", why, and
--- whether it was the user or the password; or "TIMEOUT" and askHttpProxy's.
+-- A step: an Array, "DONE" or "MORE" and the token to send; "NO", why,
+-- whether it was the user or the password, and whether Kerberos knows no such
+-- service; or "TIMEOUT" and askHttpProxy's.
 ::method logonStep private
   expose logon
   signal on halt name halted
@@ -598,6 +602,8 @@ halted:
 ::method nLogonStart private external "LIBRARY oosockets proxy_logon_start"
 ::method nLogonStep private external "LIBRARY oosockets proxy_logon_step"
 ::method nLogonEnd private external "LIBRARY oosockets proxy_logon_end"
+::method nLogonWrap private external "LIBRARY oosockets proxy_logon_wrap"
+::method nLogonUnwrap private external "LIBRARY oosockets proxy_logon_unwrap"
 
 -- Reads the body of an answer (hearHttpProxy's) whose connection is used
 -- again: .nil, or why not.
@@ -779,17 +785,46 @@ halted:
 ::method nDigest private external "LIBRARY oosockets proxy_digest"
 ::method nRandomHex private external "LIBRARY oosockets proxy_random_hex"
 
--- SOCKS5 (RFC 1928, and 1929 for the user and the password): as
--- askHttpProxy; the numbers are SOCKS5's. The password goes in clear, and
--- whoever is on the way can choose the method: with Network~proxyBasic
--- .false it is not offered (Rony, 24/12/2026).
+-- SOCKS5 (RFC 1928; 1929 for the user and the password, 1961 for Kerberos): as
+-- askHttpProxy; the numbers are SOCKS5's. The proxy chooses among the methods
+-- offered. The password goes in clear, and whoever is on the way can choose the
+-- method: with Network~proxyBasic .false it is not offered (Rony, 24/12/2026).
+-- Kerberos is offered as for an HTTP proxy; if the proxy chooses it and it
+-- cannot begin here, again without it, on a new connection; and if the proxy
+-- does not take enciphered messages, again with messages that are only signed.
 ::method askSocksProxy private
   signal on halt name halted
   use arg route
+  kerberos = route~proxy~user \== .nil | .Network~proxyLogon \== "NONE"
+  encipher = .true; troubles = ""
+  loop
+    why = self~askSocks(route, kerberos, encipher, troubles)
+    self~endLogon                            -- what the socket goes through, it has
+    if why == .nil then return .nil
+    select case why[1]
+      when .nil then do                      -- Kerberos cannot begin: why
+        kerberos = .false; troubles = "; Kerberos:" why[2]
+      end
+      when .false then encipher = .false
+      otherwise return why
+    end
+    why = self~proxyAgain(route)
+    if why \== .nil then return why
+  end
+halted:
+  self~endLogon
+  raise propagate
+
+-- One connection's worth of it: as askSocksProxy; or an Array whose first item
+-- is .nil (without Kerberos, and why) or .false (without enciphering).
+::method askSocks private
+  signal on halt name halted
+  use arg route, kerberos, encipher, troubles
   user = route~proxy~user
   methods = "00"x
   withPassword = user \== .nil & .Network~proxyBasic
-  if withPassword then methods ||= "02"x
+  if withPassword then methods = "02"x || methods
+  if kerberos then methods = "01"x || methods
   why = self~tellProxy(route, "05"x || methods~length~d2c || methods)
   if why \== .nil then return why
   r = self~hearProxy(route, 2)
@@ -799,17 +834,23 @@ halted:
   method = r[2]~right(1)
   select
     when method == "00"x then nop
+    when method == "01"x, kerberos then do
+      why = self~socksKerberos(route, encipher)
+      if why \== .nil then return why
+    end
     when method == "02"x, withPassword then do
       why = self~tellProxy(route, "01"x || user~length~d2c || user || route~password~length~d2c || route~password)
       if why \== .nil then return why
       r = self~hearProxy(route, 2)
       if r[1] \== "OK" then return r[2]
       if r[2]~right(1) \== "00"x then
-        return .array~of("the proxy did not accept the user and the password", "EACCES", r[2]~right(1)~c2d)
+        return .array~of("the proxy did not accept the user and the password" || troubles, "EACCES", r[2]~right(1)~c2d)
     end
-    when method == "FF"x, user == .nil then return .array~of("the proxy asks for a user and a password", "EACCES", 255)
+    when method == "FF"x, user == .nil then return .array~of("the proxy asks for a user and a password" || troubles, "EACCES", 255)
     when method == "FF"x, \withPassword then
-      return .array~of("the proxy asks for authentication, and SOCKS5 would send the password in clear, but Network~proxyBasic is .false", "EACCES", 255)
+      return .array~of("the proxy asks for authentication, and SOCKS5 would send the password in clear, but Network~proxyBasic is .false" || troubles, "EACCES", 255)
+    when method == "FF"x, troubles \== "" then
+      return .array~of("the proxy asks for a kind of authentication that cannot be used here" || troubles, "EACCES", 255)
     when method == "FF"x then return .array~of("the proxy asks for a kind of authentication that is not known here", "EACCES", 255)
     otherwise return other
   end
@@ -846,6 +887,92 @@ halted:
   r = self~hearProxy(route, n + 2)
   if r[1] \== "OK" then return r[2]
   return .nil
+halted:
+  raise propagate
+
+-- SOCKS5's Kerberos (RFC 1961), which the proxy has chosen: the logon, and the
+-- agreement on the messages; from then on all goes in them. .nil, or as
+-- askSocks. The user's ticket is not handed over to the proxy (delegation,
+-- which the RFC wants), and nothing goes unprotected, which some proxies allow.
+::method socksKerberos private
+  expose logon proxySigned
+  signal on halt name halted
+  use arg route, encipher
+  services = .Network~proxyService
+  if services == .nil then services = "rcmd socks"     -- Dante's and curl's; the RFC's
+  do service over services~makeArray(" ")
+    self~startLogon(route, "SOCKS", service)
+    r = self~logonStep(route, "")
+    if r[1] \== "NO" then leave
+    if \r[4] then leave
+  end
+  if r[1] == "TIMEOUT" then return r[2]
+  if r[1] == "NO", r[3] then return .array~of("Kerberos did not accept the user and the password:" r[2], "EACCES", 0)
+  if r[1] == "NO" then return .array~of(.nil, r[2])
+  if route~proxy~user == .nil then refused = "the proxy did not accept the user who is logged on (Kerberos)"
+  else refused = "the proxy did not accept the user and the password (Kerberos)"
+  steps = 0
+  loop
+    if r[2] \== "" then do
+      why = self~tellMessage(route, "01"x, r[2])
+      if why \== .nil then return why
+    end
+    if r[1] == "DONE" then leave
+    steps += 1
+    if steps > 5 then return .array~of(refused, "EACCES", 0)
+    a = self~hearMessage(route, "01"x)
+    -- Dante says no by closing the connection, others with the RFC's FF
+    if a[1] == "REFUSED" then return .array~of(refused, "EACCES", a[3])
+    if a[1] \== "OK" then return a[2]
+    r = self~logonStep(route, a[2])
+    if r[1] == "TIMEOUT" then return r[2]
+    if r[1] == "NO" then return .array~of("the proxy did not prove who it is (Kerberos:" r[2]")", "EACCES", 0)
+  end
+  -- 1, signed; 2, enciphered too. What is asked for is signed itself
+  level = self~nLogonWrap(logon, (1 + encipher)~d2c, .false)
+  if level == .nil then return .array~of("Kerberos cannot protect the connection to the proxy", "EPROTO", 0)
+  why = self~tellMessage(route, "02"x, level)
+  if why \== .nil then return why
+  a = self~hearMessage(route, "02"x)
+  if a[1] == "REFUSED" then do
+    if encipher then return .array~of(.false)
+    return .array~of("the proxy does not protect the connection as asked (Kerberos)", "EPROTO", a[3])
+  end
+  if a[1] \== "OK" then return a[2]
+  level = self~nLogonUnwrap(logon, a[2])
+  if level \== "01"x & level \== "02"x then
+    return .array~of("the proxy does not protect the connection as asked (Kerberos)", "EPROTO", 0)
+  self~nThroughMessages(logon, level == "02"x)
+  proxySigned = .true
+  return .nil
+halted:
+  raise propagate
+
+-- One of RFC 1961's messages before the connection goes in them: 1, the type,
+-- two bytes with the length, and that.
+::method tellMessage private
+  signal on halt name halted
+  use arg route, type, token
+  if token~length > 65535 then return .array~of("Kerberos' ticket is too long for a proxy", "EMSGSIZE", 0)
+  return self~tellProxy(route, "01"x || type || token~length~d2c(2) || token)
+halted:
+  raise propagate
+
+-- "OK" and what it has; "REFUSED", "" and the number; or "ERROR" and why.
+::method hearMessage private
+  signal on halt name halted
+  use arg route, type
+  r = self~hearProxy(route, 2)
+  if r[1] \== "OK" then do
+    if wordPos(r[2][2], "EOF ECONNRESET EPIPE ECONNABORTED") > 0 then return .array~of("REFUSED", "", 0)
+    return r
+  end
+  if r[2] == "01FF"x then return .array~of("REFUSED", "", 255)
+  if r[2] \== "01"x || type then return .array~of("ERROR", .array~of("the proxy did not answer as a SOCKS5 proxy", "EPROTO", 0))
+  r = self~hearProxy(route, 2)
+  if r[1] \== "OK" then return r
+  if r[2] == "0000"x then return .array~of("OK", "")
+  return self~hearProxy(route, r[2]~c2d)
 halted:
   raise propagate
 
@@ -967,9 +1094,9 @@ halted:
   expose closed st desc buffer tls name
   use strict arg
   signal on halt name halted
-  self~enterRead
+  self~enterRead(.context)
   do
-    self~enterWrite
+    self~enterWrite(.context)
     do
       if closed then
         raise syntax 48.3 additional (failureItems("the socket is closed (" || name || ")", "EBADF", 0, "", "SOCKET"))
@@ -985,13 +1112,15 @@ halted:
       closed = .true
       st = "UNKNOWN"; desc = "UNKNOWN:"
     finally
-      self~leaveWrite
+      self~leaveWrite(.context)
     end
   finally
-    self~leaveRead
+    self~leaveRead(.context)
   end
   return r[2]
 halted:
+  self~leaveWrite(.context)
+  self~leaveRead(.context)
   raise propagate
 
 /* ---- urgent data (P5) ---------------------------------------------------- */
@@ -1015,7 +1144,7 @@ halted:
   if byte~length \== 1 then
     raise syntax 88.917 array("byte", "must be one byte; found" byte~length "bytes")
   self~noTlsForUrgent("sendUrgent")
-  self~enterWrite
+  self~enterWrite(.context)
   do
     ok = self~sendKept("HELD")
     if ok then do
@@ -1041,11 +1170,12 @@ halted:
       end
     end
   finally
-    self~leaveWrite
+    self~leaveWrite(.context)
   end
   if ok then return 0
   raise notready description(name) additional(self) return (1)
 halted:
+  self~leaveWrite(.context)
   raise propagate
 
 /** readUrgent: the urgent byte that has arrived and was not read yet;
@@ -1104,8 +1234,10 @@ halted:
 
 -- Urgent data and TLS: the byte would go past TLS.
 ::method noTlsForUrgent private unguarded
-  expose tls name proxyTls
+  expose tls name proxyTls proxySigned
   use arg who
+  if \tls, var("proxySigned") then
+    raise syntax (errorCode(self)) additional (failureItems("urgent data would go past the proxy's Kerberos (" || name || ")", "EOPNOTSUPP", 0, "", "PROXY"))
   if tls | var("proxyTls") then
     raise syntax 48.4 additional (failureItems("urgent data would go past TLS (" || name || ")", "EOPNOTSUPP", 0, "", "TLS"))
 
@@ -1124,7 +1256,7 @@ halted:
     if count == 0 then return ""
     raise syntax 93.914 array("count", "0, 1", count)
   end
-  self~enterRead                             -- see ReadGate
+  self~enterRead(.context)                             -- see ReadGate
   do
     loop
       p = buffer~pos("0a"x)
@@ -1149,10 +1281,11 @@ halted:
         raise notready description(name) additional(self) return ""
     end
   finally
-    self~leaveRead
+    self~leaveRead(.context)
   end
   return
 halted:
+  self~leaveRead(.context)
   raise propagate
 
 /** charIn(, n): exactly n bytes (default 1), waiting for them; fewer only
@@ -1167,7 +1300,7 @@ halted:
   if length < 0 then
     raise syntax 93.906 array("length", length)
   if length == 0 then return ""
-  self~enterRead                             -- see ReadGate
+  self~enterRead(.context)                             -- see ReadGate
   do
     loop while buffer~length < length
       if atEnd | closed then do
@@ -1182,10 +1315,11 @@ halted:
     data = buffer~left(length); buffer = buffer~substr(length + 1)
     self~ready
   finally
-    self~leaveRead
+    self~leaveRead(.context)
   end
   return data
 halted:
+  self~leaveRead(.context)
   raise propagate
 
 /** read([max]): whatever has arrived, up to max bytes (default 65536),
@@ -1198,7 +1332,7 @@ halted:
   if \isWhole(max) then raise syntax 93.907 array("max", max)
   if max < 1 then
     raise syntax 93.907 array("max", max)
-  self~enterRead                             -- see ReadGate
+  self~enterRead(.context)                             -- see ReadGate
   do
     if buffer == "", \(atEnd | closed) then do
       r = self~fill(readTimeout)             -- "EOF": round again, to the end
@@ -1213,10 +1347,11 @@ halted:
     data = buffer~left(min(max, buffer~length)); buffer = buffer~substr(data~length + 1)
     self~ready
   finally
-    self~leaveRead
+    self~leaveRead(.context)
   end
   return data
 halted:
+  self~leaveRead(.context)
   raise propagate
 
 /** peek([max]): what read(max) would return, up to max bytes (default
@@ -1234,7 +1369,7 @@ halted:
   if \isWhole(max) then raise syntax 93.907 array("max", max)
   if max < 1 then
     raise syntax 93.907 array("max", max)
-  self~enterRead                             -- see ReadGate
+  self~enterRead(.context)                             -- see ReadGate
   do
     -- What is in the buffer, read would return first; else it is looked
     -- at where it is (the system, or TLS), and not taken into the buffer.
@@ -1255,10 +1390,11 @@ halted:
     if data~length < max then data ||= self~arrivedSince(max - data~length, .true)
     self~ready
   finally
-    self~leaveRead
+    self~leaveRead(.context)
   end
   return data
 halted:
+  self~leaveRead(.context)
   raise propagate
 
 /** chars: the bytes that have arrived; 1 if none have yet but the
@@ -1299,12 +1435,13 @@ halted:
 -- may come; 0 if the socket is closed), 0 for available.
 ::method look private unguarded
   expose buffer atEnd closed st inputShut
+  signal on halt name halted
   use arg what
   if inputShut then do
     self~drainInput
     return 0
   end
-  if \self~tryEnterRead then do
+  if \self~tryEnterRead(.context) then do
     if what == "A" | closed then return 0
     return 1
   end
@@ -1321,9 +1458,12 @@ halted:
       otherwise n = 1
     end
   finally
-    self~leaveRead
+    self~leaveRead(.context)
   end
   return n
+halted:
+  self~leaveRead(.context)
+  raise propagate
 
 /* ---- output ------------------------------------------------------------- */
 
@@ -1572,17 +1712,18 @@ halted:
     otherwise
       raise syntax 88.917 array("bufferOutput", "must be .true, .false or a positive whole number of bytes; found" value)
   end
-  self~enterWrite                            -- see SocketOutput
+  self~enterWrite(.context)                            -- see SocketOutput
   do
     ok = self~sendKept("HELD")
     if ok then self~keepSize = size
   finally
-    self~leaveWrite
+    self~leaveWrite(.context)
   end
   if \ok then
     raise notready description(name) additional(self)
   return
 halted:
+  self~leaveWrite(.context)
   raise propagate
 
 /** .true when small writes go out at once (TCP_NODELAY), .false (the
@@ -1751,19 +1892,21 @@ bad:
   signal on halt name halted
   use strict arg host = .nil, options = .nil
   if host == .nil then host = peerHost
-  self~enterRead                             -- the handshake reads and writes
+  self~enterRead(.context)                             -- the handshake reads and writes
   do
-    self~enterWrite
+    self~enterWrite(.context)
     do
       self~handshake(host~string, options, readTimeout, "TCPSocket~startTLS")
     finally
-      self~leaveWrite
+      self~leaveWrite(.context)
     end
   finally
-    self~leaveRead
+    self~leaveRead(.context)
   end
   return
 halted:
+  self~leaveWrite(.context)
+  self~leaveRead(.context)
   raise propagate
 
 /** .true once TLS has started (TLSSocket, or startTLS). */
@@ -1981,9 +2124,9 @@ halted:
   if r[1] \== "PENDING" then return .true      -- made, or no TLS any more
   timeout = readTimeout
   if timeout == .nil then timeout = -1
-  self~enterRead                             -- the handshake reads and writes
+  self~enterRead(.context)                             -- the handshake reads and writes
   do
-    self~enterWrite
+    self~enterWrite(.context)
     do
       r = self~nTLSMore(timeout)
       loop while r[1] == "AGAIN" | r[1] == "REVOCATION"
@@ -1991,10 +2134,10 @@ halted:
         else r = self~nTLSMore(self~fetchRound(r))   -- see fetchRound
       end
     finally
-      self~leaveWrite
+      self~leaveWrite(.context)
     end
   finally
-    self~leaveRead
+    self~leaveRead(.context)
   end
   select
     when r[1] == "OK" then return .true
@@ -2013,6 +2156,8 @@ halted:
   end
   return .false
 halted:
+  self~leaveWrite(.context)
+  self~leaveRead(.context)
   raise propagate
 
 /** startTLSServer(options): the server's side of TLS on this connection,
@@ -2026,9 +2171,9 @@ halted:
   use strict arg options
   settings = serverSettings(options, "TCPSocket~startTLSServer")
   where = self~optionWhere
-  self~enterRead                             -- the handshake reads and writes
+  self~enterRead(.context)                             -- the handshake reads and writes
   do
-    self~enterWrite
+    self~enterWrite(.context)
     do
       self~beforeHandshake(where)
       timeout = readTimeout
@@ -2040,10 +2185,10 @@ halted:
         else r = self~nTLSMore(self~fetchRound(r))   -- see fetchRound
       end
     finally
-      self~leaveWrite
+      self~leaveWrite(.context)
     end
   finally
-    self~leaveRead
+    self~leaveRead(.context)
   end
   if r[1] == "OK" then do
     tls = .true
@@ -2054,6 +2199,8 @@ halted:
     raise syntax 48.4 additional (failureItems("timed out" where, "ETIMEDOUT", 0, "", "TLS"))
   raise syntax 48.4 additional (withMore(failureItems(r[2] where, r[3], r[4], r[5], r[6]), r))
 halted:
+  self~leaveWrite(.context)
+  self~leaveRead(.context)
   raise propagate
 
 /** host:port, as given or as accepted ("[::1]:8888" for IPv6). */
@@ -2124,17 +2271,18 @@ halted:
         return
       end
   end
-  if \self~tryEnterRead then return
+  if \self~tryEnterRead(.context) then return
   do
     -- again while TLS has more that has arrived: the system does not know of it
     do until r \== "OK" | \self~nHeld
       r = self~fill(0, .true)
     end
   finally
-    self~leaveRead
+    self~leaveRead(.context)
   end
   return
 halted:
+  self~leaveRead(.context)
   raise propagate
 
 /* ---- private ------------------------------------------------------------ */
@@ -2370,12 +2518,12 @@ halted:
   self~drainInput                            -- see shutdownInput
   timeout = writeTimeout
   if timeout == .nil then timeout = -1
-  self~enterWrite                            -- see SocketOutput
+  self~enterWrite(.context)                            -- see SocketOutput
   do
     if closed then r = .nil                  -- closed while it waited
     else r = self~keep(data, timeout)
   finally
-    self~leaveWrite
+    self~leaveWrite(.context)
   end
   if r == .nil then do
     self~stopped("closed")
@@ -2383,6 +2531,7 @@ halted:
   end
   return self~sent(r)
 halted:
+  self~leaveWrite(.context)
   raise propagate
 
 -- Sends what was kept. .true when sent (or nothing was kept); else the
@@ -2402,30 +2551,32 @@ halted:
   if timeout == .nil then timeout = -1
   if how == "HELD" then return self~sent(self~sendAllKept(timeout))
   if how == "TRY" then do
-    if \self~tryEnterWrite then return .true
+    if \self~tryEnterWrite(.context) then return .true
   end
-  else self~enterWrite
+  else self~enterWrite(.context)
   do
     r = self~sendAllKept(timeout)
   finally
-    self~leaveWrite
+    self~leaveWrite(.context)
   end
   return self~sent(r)
 halted:
+  self~leaveWrite(.context)
   raise propagate
 
 -- select: sends of what was kept what goes without waiting. nSend's
 -- result; .nil while a write is under way (it sends what was kept).
 ::method sendKeptNow private unguarded
   signal on halt name halted
-  if \self~tryEnterWrite then return .nil
+  if \self~tryEnterWrite(.context) then return .nil
   do
     r = self~sendAllKept(0)
   finally
-    self~leaveWrite
+    self~leaveWrite(.context)
   end
   return r
 halted:
+  self~leaveWrite(.context)
   raise propagate
 
 -- The state after a send's result.
@@ -2476,13 +2627,18 @@ halted:
 -- waiting, unless a read under way in another activity is doing it.
 ::method drainInput private unguarded
   expose inputShut closed
+  signal on halt name halted
   if \inputShut | closed then return
-  if \self~tryEnterRead then return
+  if \self~tryEnterRead(.context) then return
   do
     self~discardInput
   finally
-    self~leaveRead
+    self~leaveRead(.context)
   end
+  return
+halted:
+  self~leaveRead(.context)
+  raise propagate
 
 -- The same, by who holds the read gate: the buffer is dropped, the input
 -- is at its end, and what the system has is read and thrown away (as much
@@ -2613,9 +2769,12 @@ badLinger:
    wait (select, close, abort) may wait behind it: so no method here is
    guarded, and none holds a lock while it waits. Instead, one activity at
    a time writes: enterWrite waits until no other does (a short guarded
-   section), sets writing, and lets the lock go; leaveWrite, in a FINALLY
-   clause, clears it however the write ends (sent, NOTREADY, SYNTAX,
-   HALT). tryEnterWrite takes the gate only if it is free, without
+   section), notes in writing whose it is, and lets the lock go;
+   leaveWrite, in a FINALLY clause, clears it however the write ends (sent,
+   NOTREADY, SYNTAX). A HALT is taken after any clause, FINALLY itself and
+   what is in there too, so who enters also leaves at its HALT label:
+   leaveWrite is one clause (native), and does nothing for who has not, or
+   no longer has, the gate. Who: its .context. tryEnterWrite takes the gate only if it is free, without
    waiting. Data is kept and sent in order, whichever activity sends it;
    keep, sendAllKept, sendAll and dropKept are called only by who holds
    the gate. Results are nSend's.                                         */
@@ -2668,34 +2827,41 @@ halted:
 
 ::class SocketOutput mixinclass Object
 
--- Waits until no other activity writes, and writes from now on.
+-- Waits until no other activity writes, and writes from now on: who, the
+-- caller's .context.
 ::method enterWrite private unguarded
   expose writing
+  signal on halt name halted
+  use arg who
   guard on
   if var("writing") == 0 then writing = .false
-  guard on when \writing
-  writing = .true
+  guard on when writing == .false
+  writing = who
   guard off
+  return
+halted:
+  raise propagate
 
 -- As enterWrite, but only if no other activity writes now: .true if the
 -- gate was taken, .false (without waiting) if not.
 ::method tryEnterWrite private unguarded
   expose writing
+  signal on halt name halted
+  use arg who
   guard on
   if var("writing") == 0 then writing = .false
-  if writing then do
+  if writing \== .false then do
     guard off
     return .false
   end
-  writing = .true
+  writing = who
   guard off
   return .true
+halted:
+  raise propagate
 
-::method leaveWrite private unguarded
-  expose writing
-  guard on
-  writing = .false
-  guard off
+-- leaveWrite(who): guarded, for a moment (see gate_leave_write).
+::method leaveWrite private external "LIBRARY oosockets gate_leave_write"
 
 -- keep(data, timeout): sends data at once if nothing is kept and no
 -- buffer is set; else adds it to what is kept, and sends all of it when
@@ -2770,9 +2936,14 @@ halted:
 -- that write fails, and drops it itself.
 ::method dropKept private unguarded
   expose kept
-  if \self~tryEnterWrite then return
+  signal on halt name halted
+  if \self~tryEnterWrite(.context) then return
   if var("kept") then kept = .mutableBuffer~new
-  self~leaveWrite
+  self~leaveWrite(.context)
+  return
+halted:
+  self~leaveWrite(.context)
+  raise propagate
 
 -- Bytes kept, without the gate.
 ::method keptLength private unguarded
@@ -2797,8 +2968,8 @@ halted:
    receive) is unguarded, and holds no lock while it waits: select,
    readable, chars, lines, available and close must never wait behind it.
    Instead it enters this gate in a short guarded section, and leaves it
-   in a FINALLY clause, however it ends (data, the end, NOTREADY, SYNTAX,
-   HALT). From the gate's first clause on, the others see the read: select
+   in a FINALLY clause, however it ends (data, the end, NOTREADY, SYNTAX),
+   and at its HALT label: see SocketOutput. From the gate's first clause on, the others see the read: select
    and readable leave the socket alone (not ready, unless closed); chars
    and lines answer 1, available 0. A mixin, so that the gate's lock is a
    scope of its own.
@@ -2812,42 +2983,59 @@ halted:
 
 ::class ReadGate mixinclass Object
 
--- Counts a read; with exclusive (the default), first waits until no other
--- read is under way.
+-- Notes a read, who's (the caller's .context); with exclusive (the default),
+-- first waits until no other read is under way. reader is who reads alone, or
+-- .false; sharing, how many others do, those in sharers. Each is set in one
+-- clause, so that a HALT finds nothing half done.
 ::method enterRead private unguarded
-  expose reading
-  use arg exclusive = .true
+  expose reader sharing sharers
+  signal on halt name halted
+  use arg who, exclusive = .true
   guard on
-  if var("reading") == 0 then reading = 0
-  if exclusive then guard on when reading == 0
-  reading += 1
+  if var("reader") == 0 then do
+    sharing = 0; reader = .false
+  end
+  if exclusive then do
+    guard on when reader == .false & sharing == 0
+    reader = who
+  end
+  else do
+    if var("sharers") == 0 then sharers = .IdentityTable~new
+    sharers[who] = who; sharing = sharers~items
+  end
   guard off
+  return
+halted:
+  raise propagate
 
 -- The gate, only if no read is under way: .true if taken, .false (without
 -- waiting) if not.
 ::method tryEnterRead private unguarded
-  expose reading
+  expose reader sharing
+  signal on halt name halted
+  use arg who
   guard on
-  if var("reading") == 0 then reading = 0
-  if reading > 0 then do
+  if var("reader") == 0 then do
+    sharing = 0; reader = .false
+  end
+  if reader \== .false | sharing > 0 then do
     guard off
     return .false
   end
-  reading = 1
+  reader = who
   guard off
   return .true
+halted:
+  raise propagate
 
-::method leaveRead private unguarded
-  expose reading
-  guard on
-  reading -= 1
-  guard off
+-- leaveRead(who): guarded, for a moment (see gate_leave_read).
+::method leaveRead private external "LIBRARY oosockets gate_leave_read"
 
 -- select: is a read under way (in another activity)? Without waiting.
 ::method readBusy package unguarded
-  expose reading
-  if var("reading") == 0 then return .false
-  return reading > 0
+  expose reader sharing
+  if var("reader") == 0 then return .false
+  return reader \== .false | sharing > 0
 
 
 /*============================================================================*/
@@ -5085,7 +5273,7 @@ halted:
   expose closed where
   use strict arg
   signal on halt name halted
-  self~enterRead                             -- not under an accept
+  self~enterRead(.context)                             -- not under an accept
   do
     if closed then
       raise syntax 48.3 additional (failureItems("the server socket is closed (" || where || ")", "EBADF", 0, "", "SOCKET"))
@@ -5094,10 +5282,11 @@ halted:
       raise syntax 48.3 additional (failureItems("cannot detach:" r[2] "(" || where || ")", r[3], r[4], r[5], r[6]))
     closed = .true
   finally
-    self~leaveRead
+    self~leaveRead(.context)
   end
   return r[2]
 halted:
+  self~leaveRead(.context)
   raise propagate
 
 /** accept: waits for a client and returns its .TCPSocket. With an
@@ -5116,7 +5305,7 @@ halted:
     raise syntax (errorCode(self)) additional (failureItems("the server socket is closed (" || where || ")", "EBADF", 0, "", "SOCKET"))
   timeout = acceptTimeout
   if timeout == .nil then timeout = -1
-  self~enterRead                             -- one accept at a time: see ReadGate
+  self~enterRead(.context)                             -- one accept at a time: see ReadGate
   do
     r = self~nAccept(timeout)
     loop while r[1] == "AGAIN"               -- see "HALT" in oosockets.cpp
@@ -5124,7 +5313,7 @@ halted:
       r = self~nAccept(r[2])
     end
   finally
-    self~leaveRead
+    self~leaveRead(.context)
   end
   select
     when r[1] == "OK" then return self~accepted(r[2])
@@ -5134,6 +5323,7 @@ halted:
   end
   return
 halted:
+  self~leaveRead(.context)
   raise propagate
 
 ::method close unguarded
@@ -5800,7 +5990,7 @@ halted:
   end
   timeout = receiveTimeout
   if timeout == .nil then timeout = -1
-  self~enterRead(.false)                     -- see ReadGate
+  self~enterRead(.context, .false)                     -- see ReadGate
   do
     if peek then r = self~nPeek(timeout)
     else r = self~nReceive(timeout)
@@ -5809,7 +5999,7 @@ halted:
       else r = self~nReceive(r[2])
     end
   finally
-    self~leaveRead
+    self~leaveRead(.context)
   end
   select
     when r[1] == "OK" then do
@@ -5828,6 +6018,7 @@ halted:
   end
   return
 halted:
+  self~leaveRead(.context)
   raise propagate
 
 /** connect(host, port): from now on send(data) goes there, and only its
@@ -5921,7 +6112,7 @@ halted:
   expose closed port
   use strict arg
   signal on halt name halted
-  self~enterRead                             -- not under a receive
+  self~enterRead(.context)                             -- not under a receive
   do
     self~checkOpen
     r = self~nDetach
@@ -5929,10 +6120,11 @@ halted:
       raise syntax 48.3 additional (failureItems("cannot detach:" r[2] "(port" port")", r[3], r[4], r[5], r[6]))
     closed = .true
   finally
-    self~leaveRead
+    self~leaveRead(.context)
   end
   return r[2]
 halted:
+  self~leaveRead(.context)
   raise propagate
 
 /** Seconds receive may wait; .nil, the default: as long as it takes. */
@@ -7046,7 +7238,7 @@ halted:
   self~handshakeMade                         -- and the checks after it (see fetchRound)
   timeout = receiveTimeout
   if timeout == .nil then timeout = -1
-  self~enterRead(.false)                     -- see ReadGate
+  self~enterRead(.context, .false)                     -- see ReadGate
   do
     if peek then r = self~nPeek(timeout)
     else r = self~nReceive(timeout)
@@ -7055,7 +7247,7 @@ halted:
       else r = self~nReceive(r[2])
     end
   finally
-    self~leaveRead
+    self~leaveRead(.context)
   end
   select
     when r[1] == "OK" then return .Datagram~new(r[2], r[3], r[4], self~localAddress)
@@ -7064,6 +7256,7 @@ halted:
   end
   return
 halted:
+  self~leaveRead(.context)
   raise propagate
 
 /** close: tells the peer (close_notify) and closes. */
@@ -7550,7 +7743,7 @@ halted:
   self~renew
   timeout = acceptTimeout
   if timeout == .nil then timeout = -1
-  self~enterRead                             -- one accept at a time: see ReadGate
+  self~enterRead(.context)                             -- one accept at a time: see ReadGate
   do
     r = self~nAccept(timeout)
     loop while r[1] == "AGAIN"               -- see "HALT" in oosockets.cpp
@@ -7559,7 +7752,7 @@ halted:
       r = self~nAccept(r[2])
     end
   finally
-    self~leaveRead
+    self~leaveRead(.context)
   end
   select
     when r[1] == "OK" then do
@@ -7575,6 +7768,7 @@ halted:
   end
   return
 halted:
+  self~leaveRead(.context)
   raise propagate
 
 -- The server's context made again when its TLSOptions' files have changed
@@ -7748,8 +7942,8 @@ halted:
 -- The class's own state: the limit of the lookups without a timeout of
 -- their own, and the name servers lookup asks, .nil the system's.
 ::method activate class
-  expose limit servers proxyDiscovery proxyBasic proxyLogon
-  limit = .nil; servers = .nil; proxyDiscovery = .true; proxyBasic = .true; proxyLogon = "KERBEROS"
+  expose limit servers proxyDiscovery proxyBasic proxyLogon proxyService
+  limit = .nil; servers = .nil; proxyDiscovery = .true; proxyBasic = .true; proxyLogon = "KERBEROS"; proxyService = .nil
 
 /** lookupTimeout (P21): the seconds a lookup of a name may take when it has
     no timeout of its own; .nil, the default: as long as the system's
@@ -8133,6 +8327,21 @@ halted:
   if wordPos(v, "KERBEROS ALL NONE") == 0 | v~words \== 1 then
     raise syntax 88.916 array("proxyLogon", '"KERBEROS", "ALL", "NONE"', value)
   proxyLogon = v
+
+/** proxyService (class attribute): the first part of the name that Kerberos
+    has for the proxies ("HTTP" in "HTTP/proxy.example.com"): .nil (the
+    default), "HTTP" for an HTTP proxy, and for a SOCKS5 one "rcmd" or, if
+    Kerberos knows none, "socks"; or a name, for both. (Rony, 24/12/2026.) */
+::attribute proxyService get class unguarded
+::attribute proxyService set class unguarded
+  expose proxyService
+  use strict arg value
+  if value \== .nil then do
+    value = value~string
+    if value == "" | value~length > 255 | value~verify(xrange("a", "z") || xrange("A", "Z") || "0123456789-_.") > 0 then
+      raise syntax 88.917 array("proxyService", "must be .nil or a service's name, of letters, digits, -, _ and .; found" urlVisible(value))
+  end
+  proxyService = value
 
 /** proxyDiscovery (class attribute): .true (the default), proxyFor lets the
     system ask the network which proxy to use, where the system's settings say
