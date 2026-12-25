@@ -780,13 +780,16 @@ halted:
 ::method nRandomHex private external "LIBRARY oosockets proxy_random_hex"
 
 -- SOCKS5 (RFC 1928, and 1929 for the user and the password): as
--- askHttpProxy; the numbers are SOCKS5's.
+-- askHttpProxy; the numbers are SOCKS5's. The password goes in clear, and
+-- whoever is on the way can choose the method: with Network~proxyBasic
+-- .false it is not offered (Rony, 24/12/2026).
 ::method askSocksProxy private
   signal on halt name halted
   use arg route
   user = route~proxy~user
   methods = "00"x
-  if user \== .nil then methods ||= "02"x
+  withPassword = user \== .nil & .Network~proxyBasic
+  if withPassword then methods ||= "02"x
   why = self~tellProxy(route, "05"x || methods~length~d2c || methods)
   if why \== .nil then return why
   r = self~hearProxy(route, 2)
@@ -796,7 +799,7 @@ halted:
   method = r[2]~right(1)
   select
     when method == "00"x then nop
-    when method == "02"x, user \== .nil then do
+    when method == "02"x, withPassword then do
       why = self~tellProxy(route, "01"x || user~length~d2c || user || route~password~length~d2c || route~password)
       if why \== .nil then return why
       r = self~hearProxy(route, 2)
@@ -805,6 +808,8 @@ halted:
         return .array~of("the proxy did not accept the user and the password", "EACCES", r[2]~right(1)~c2d)
     end
     when method == "FF"x, user == .nil then return .array~of("the proxy asks for a user and a password", "EACCES", 255)
+    when method == "FF"x, \withPassword then
+      return .array~of("the proxy asks for authentication, and SOCKS5 would send the password in clear, but Network~proxyBasic is .false", "EACCES", 255)
     when method == "FF"x then return .array~of("the proxy asks for a kind of authentication that is not known here", "EACCES", 255)
     otherwise return other
   end
@@ -2143,11 +2148,7 @@ halted:
   use arg host, options, timeout, who
   if options \== .nil, \options~isA(.TLSOptions) then
     raise syntax 88.914 array("options", "TLSOptions")
-  -- The native layer takes an empty name (a NUL ends one) as no name to
-  -- check: any certificate that is trusted would do.
-  if host == "" then raise syntax 88.908 array("host")
-  if host~pos("00"x) > 0 then
-    raise syntax 88.917 array("host", "must not have a NUL character")
+  call checkHostString host
   where = "(" || host || ", port" peerPort")"
   if peerPort == "" then where = "(" || unixShown(host) || ")"   -- a UnixSocket (P16)
   call clientStaples options, where
@@ -2712,30 +2713,37 @@ halted:
 halted:
   raise propagate
 
--- Sends all that is kept. On a timeout, what did not go out stays kept;
--- on an error, it is dropped (the connection is broken).
+-- Sends all that is kept. On a timeout, or a HALT, what did not go out stays
+-- kept; on an error, it is dropped (the connection is broken).
 ::method sendAllKept private unguarded
   expose kept
-  signal on halt name halted
   use arg timeout
+  -- how many bytes went out, and the last result counted there: in one
+  -- variable, since a HALT may come between any two clauses, and what went
+  -- out must not be sent again
+  gone = .array~of(0, .nil); r = .nil
+  signal on halt name halted
   if var("kept") == 0 then kept = .mutableBuffer~new
   if kept~length == 0 then return .array~of("OK", 0)
-  r = self~nSend(kept~string, timeout)
+  data = kept~string
+  r = self~nSend(data, timeout, 0)
   loop while r[1] == "AGAIN" | r[1] == "REVOCATION"   -- see "HALT" in oosockets.cpp
-    if r[1] == "REVOCATION" then do          -- see fetchRound: nothing went out
-      r = self~nSend(kept~string, self~fetchRound(r))
-      iterate
+    if r[1] == "REVOCATION" then             -- see fetchRound: nothing went out
+      r = self~nSend(data, self~fetchRound(r), gone[1])
+    else do
+      gone = .array~of(gone[1] + r[2], r)
+      r = self~nSend(data, r[3], gone[1])
     end
-    kept = .mutableBuffer~new(kept~substr(r[2] + 1))   -- what went out is not kept
-    r = self~nSend(kept~string, r[3])
   end
-  select
-    when r[1] == "OK" then kept~setBufferSize(0)
-    when r[1] == "TIMEOUT" then kept = .mutableBuffer~new(kept~substr(r[2] + 1))
-    otherwise kept~setBufferSize(0)
-  end
+  if r[1] == "TIMEOUT" then kept = .mutableBuffer~new(data~substr(gone[1] + r[2] + 1))
+  else kept = .mutableBuffer~new
   return r
 halted:
+  if r \== .nil then do                       -- else nothing went out
+    count = gone[1]
+    if r \== gone[2], wordPos(r[1], "AGAIN TIMEOUT OK") > 0 then count += r[2]
+    kept = .mutableBuffer~new(data~substr(count + 1))
+  end
   raise propagate
 
 -- nSend, going on after each "AGAIN" (see "HALT" in oosockets.cpp); the
@@ -2744,15 +2752,14 @@ halted:
   signal on halt name halted
   use arg data, timeout
   total = 0
-  r = self~nSend(data, timeout)
+  r = self~nSend(data, timeout, 0)
   loop while r[1] == "AGAIN" | r[1] == "REVOCATION"
-    if r[1] == "REVOCATION" then do          -- see fetchRound: nothing went out
-      r = self~nSend(data, self~fetchRound(r))
-      iterate
+    if r[1] == "REVOCATION" then             -- see fetchRound: nothing went out
+      r = self~nSend(data, self~fetchRound(r), total)
+    else do
+      total += r[2]
+      r = self~nSend(data, r[3], total)
     end
-    total += r[2]
-    data = data~substr(r[2] + 1)
-    r = self~nSend(data, r[3])
   end
   if r~items > 1, r[2]~dataType("W") then r[2] = r[2] + total
   return r
@@ -3058,6 +3065,7 @@ halted:
     raise syntax 88.914 array("options", "TLSOptions")
   if host~isA(.Collection) then
     raise syntax 88.938 array("A collection of addresses", "TLSSocket~new", "TCPSocket~new, then startTLS with the name the server's certificate has")
+  call checkHostString host~string           -- before connecting
   call clientStaples options, "(" || host~string || ", port" port~string || ")"
   timeout = checkTimeout(connectTimeout, "TLSSocket~new", "connectTimeout")
   started = .DateTime~new
@@ -3081,6 +3089,7 @@ halted:
   use strict arg handle, host = .nil, options = .nil, connectTimeout = .nil
   if options \== .nil, \options~isA(.TLSOptions) then
     raise syntax 88.914 array("options", "TLSOptions")
+  if host \== .nil then call checkHostString host~string
   timeout = checkTimeout(connectTimeout, "TLSSocket~adopt", "connectTimeout")
   handle = checkHandle(handle)
   r = self~nAdoptHandle(handle, "TCP")
@@ -6879,8 +6888,7 @@ halted:
   else do
     use strict arg host, port, options = .nil, connectTimeout = .nil, localAddress = "", localPort = 0
     host = host~string
-    if host == "" then
-      raise syntax 88.908 array("host")
+    call checkHostString host
     port = checkPort(port, "DTLSSocket~new")
     -- The client's own end, as TCPSocket~new's: "" (or .nil) any address,
     -- 0 (or .nil) a port of the system's choice (Rony's R2).
@@ -6954,7 +6962,10 @@ halted:
 ::method adopt class
   signal on halt name halted
   use strict arg handle, host = .nil, options = .nil, connectTimeout = .nil
-  if host \== .nil then call checkServerName host~string, "("host~string")"
+  if host \== .nil then do
+    call checkHostString host~string
+    call checkServerName host~string, "("host~string")"
+  end
   return self~new(.DTLSAdopted~new(checkHandle(handle)), host, options, connectTimeout)
 halted:
   raise propagate
@@ -8097,7 +8108,8 @@ halted:
 /** proxyBasic (class attribute): .true (the default), viaProxy may give an
     http:// proxy that asks for it the password as Basic, in clear, when it
     offers no Digest; .false, never: it fails then (Rony, 22/12/2026; curl's
-    --proxy-digest). An https:// proxy gets it over TLS, whatever this says. */
+    --proxy-digest). An https:// proxy gets it over TLS, whatever this says.
+    SOCKS5 has the password in clear only: .false, it is not offered. */
 ::attribute proxyBasic get class unguarded
 ::attribute proxyBasic set class unguarded
   expose proxyBasic
@@ -11155,6 +11167,16 @@ halted:
 
 -- The names of option that are TCP's and IP's, not a Unix domain socket's
 -- (P16).
+
+-- The host of a client with TLS or DTLS. The native layer takes an empty name
+-- (a NUL ends one) as no name to check: any certificate that is trusted
+-- would do.
+::routine checkHostString
+  use arg host
+  if host == "" then raise syntax 88.908 array("host")
+  if host~pos("00"x) > 0 then
+    raise syntax 88.917 array("host", "must not have a NUL character")
+
 -- The name a server's certificate must have, where nothing is looked up
 -- (startTLS, adopt): one that is no host name is refused as a lookup would.
 ::routine checkServerName

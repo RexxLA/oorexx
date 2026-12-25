@@ -1018,7 +1018,16 @@ static Clock::time_point deadlineFrom(double seconds)
 // left), and oosockets.cls calls it again, running a clause in between,
 // where a HALT is raised. On Unix, a signal also ends the wait at once
 // (poll is interrupted).
+// Nor does a call that need not wait, because the network goes on a little at
+// a time, last more than that: a write of much data to a peer that reads
+// slowly, a TLS record that comes byte by byte. It returns "AGAIN" too, once
+// SLICE_MS have gone by (sliceEnd).
 static const int SLICE_MS = 100;
+
+static Clock::time_point sliceFromNow()
+{
+    return Clock::now() + std::chrono::milliseconds(SLICE_MS);
+}
 
 // As waitFor, but for SLICE_MS at most: 1 ready, 0 the deadline came, 2
 // the slice ended first (or a signal came), -1 error (code in *err).
@@ -2312,6 +2321,7 @@ static void postFailedOutcome(PeerCheck *s, TlsOutcome &out)
 template <class Call>
 static TlsOutcome tlsRun(Sock *s, bool hasDeadline, Clock::time_point deadline, Call call)
 {
+    Clock::time_point sliceEnd = sliceFromNow();
     TlsOutcome out;
     for (;;)
     {
@@ -2393,7 +2403,7 @@ static TlsOutcome tlsRun(Sock *s, bool hasDeadline, Clock::time_point deadline, 
                 out.status = TLS_TIMEOUT;
                 return out;
             }
-            if (w == 2)
+            if (w == 2 || (w == 1 && Clock::now() >= sliceEnd))
             {
                 out.status = TLS_AGAIN;
                 return out;
@@ -8614,6 +8624,7 @@ static SchWant schSend(Sock *s, Sch *c, const char *p, size_t left, size_t &n, S
 template <class Step>
 static SchOutcome schRun(Sock *s, bool hasDeadline, Clock::time_point deadline, Step step)
 {
+    Clock::time_point sliceEnd = sliceFromNow();
     for (;;)
     {
         SchOutcome out;
@@ -8647,7 +8658,7 @@ static SchOutcome schRun(Sock *s, bool hasDeadline, Clock::time_point deadline, 
             out.status = TLS_TIMEOUT;
             return out;
         }
-        if (w == 2)
+        if (w == 2 || (w == 1 && Clock::now() >= sliceEnd))
         {
             out.status = TLS_AGAIN;
             return out;
@@ -8861,6 +8872,7 @@ static RexxArrayObject schRecvResult(RexxMethodContext *context, Sock *s, size_t
 static RexxArrayObject schSendResult(RexxMethodContext *context, Sock *s, const char *p, size_t left, double timeout)
 {
     size_t sent = 0;
+    Clock::time_point sliceEnd = sliceFromNow();
     bool hasDeadline = timeout >= 0;
     Clock::time_point deadline = deadlineFrom(hasDeadline ? timeout : 0);
     for (;;)
@@ -8890,6 +8902,10 @@ static RexxArrayObject schSendResult(RexxMethodContext *context, Sock *s, const 
         }
         sent += n;
         left -= n;
+        if (left > 0 && Clock::now() >= sliceEnd)
+        {
+            return againSent(context, sent, secondsLeft(hasDeadline, deadline));
+        }
     }
 }
 
@@ -10113,20 +10129,42 @@ static void testVerifyTime(SSL *ssl)
 #endif
 }
 
+// Which names OpenSSL 4 takes to look for in a certificate: any that is not
+// empty, as OpenSSL 3 does (see setPeerName).
+static int anyHostName(const char *, size_t len)
+{
+    return len > 0 ? 1 : 0;
+}
+
+// What a handshake answers when setPeerName is false.
+static const char *const NO_PEER_NAME = "cannot check the certificate's name: OpenSSL does not take the host name";
+
 // The name the server's certificate must have (and SNI, for a name); the
-// tests' verification time (testVerifyTime).
-static void setPeerName(SSL *ssl, const std::string &h)
+// tests' verification time (testVerifyTime). False if OpenSSL did not take
+// it: then it would look for no name, and any certificate that is trusted
+// would do, so the handshake must not begin.
+static bool setPeerName(SSL *ssl, const std::string &h)
 {
     testVerifyTime(ssl);
     if (isAddress(h))
     {
-        X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), h.substr(0, h.find('%')).c_str());
+        return X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), h.substr(0, h.find('%')).c_str()) == 1;
     }
     else
     {
         std::string n = sniName(h);
         SSL_set_tlsext_host_name(ssl, n.c_str());   // SNI
-        SSL_set1_host(ssl, n.c_str());
+        // OpenSSL 4 refuses some names (of one character, a Unix domain
+        // socket's path, "*.example"), and has then none to look for. Here
+        // every name is looked for, as with OpenSSL 3 and Schannel.
+        if (ossl.set1_host_input_validation != nullptr)
+        {
+            ossl.set1_host_input_validation(SSL_get0_param(ssl), anyHostName);
+        }
+        // For OpenSSL an empty name is no name to check, and ".example.org"
+        // any name that ends so: here neither is any server's name, and
+        // no certificate is for ".".
+        return SSL_set1_host(ssl, n.empty() || n[0] == '.' ? "." : n.c_str()) == 1;
     }
 }
 
@@ -10171,7 +10209,10 @@ RexxMethod4(RexxArrayObject, socket_starttls, CSELF, cself, CSTRING, host, RexxA
         s->host = host;
         s->trust = TrustError();
         fetchReset(s);
-        setPeerName(s->ssl, s->host);
+        if (!setPeerName(s->ssl, s->host))
+        {
+            return errorArray(context, NO_PEER_NAME, "", 0);
+        }
     }
     SSL_set_connect_state(s->ssl);
     return handshakeStep(context, s, timeout);
@@ -11465,6 +11506,7 @@ static RexxArrayObject tlsSend(RexxMethodContext *context, Sock *s, const char *
     }
 #endif
     size_t sent = 0;
+    Clock::time_point sliceEnd = sliceFromNow();
     bool hasDeadline = timeout >= 0;
     Clock::time_point deadline = deadlineFrom(hasDeadline ? timeout : 0);
     while (left > 0)
@@ -11499,6 +11541,10 @@ static RexxArrayObject tlsSend(RexxMethodContext *context, Sock *s, const char *
         }
         sent += n;
         left -= n;
+        if (left > 0 && Clock::now() >= sliceEnd)
+        {
+            return againSent(context, sent, secondsLeft(hasDeadline, deadline));
+        }
     }
     return statusResult(context, "OK", context->StringSize(sent));
 }
@@ -12772,6 +12818,7 @@ static RexxArrayObject recvOrPeekStep(RexxMethodContext *context, Sock *s, size_
     bool hasDeadline = timeout >= 0;
     Clock::time_point deadline = deadlineFrom(hasDeadline ? timeout : 0);
     std::vector<char> buf(max);
+    Clock::time_point sliceEnd = sliceFromNow();
     for (;;)
     {
         sock_t fd = s->fd;
@@ -12803,7 +12850,7 @@ static RexxArrayObject recvOrPeekStep(RexxMethodContext *context, Sock *s, size_
         {
             return statusResult(context, "TIMEOUT");
         }
-        if (w == 2)
+        if (w == 2 || (w == 1 && Clock::now() >= sliceEnd))
         {
             return statusResult(context, "AGAIN", context->DoubleToObject(secondsLeft(hasDeadline, deadline)));
         }
@@ -12842,18 +12889,21 @@ RexxMethod3(RexxArrayObject, socket_peek, CSELF, cself, size_t, max, double, tim
     return recvOrPeek(context, (Sock *)cself, max, timeout, true);
 }
 
-// nSend(data, timeout): all of data, or an error / timeout. The result
-// has, after the status, how many bytes went out; "AGAIN", those, and the
-// seconds left after SLICE_MS (to be called again with the rest).
-RexxMethod3(RexxArrayObject, socket_send, CSELF, cself, RexxStringObject, data, double, timeout)
+// nSend(data, timeout, from): all of data after its first from bytes, or an
+// error / timeout. The result has, after the status, how many bytes went out;
+// "AGAIN", those, and the seconds left after SLICE_MS (to be called again
+// for the rest: with a from, so that much data is not copied each time).
+RexxMethod4(RexxArrayObject, socket_send, CSELF, cself, RexxStringObject, data, double, timeout, size_t, from)
 {
     Sock *s = (Sock *)cself;
     if (s == nullptr || s->fd == BAD_SOCKET)
     {
         return closedResult(context);
     }
-    const char *p = context->StringData(data);
     size_t left = context->StringLength(data);
+    from = from < left ? from : left;
+    const char *p = context->StringData(data) + from;
+    left -= from;
     if (isTls(s))
     {
         return tlsSend(context, s, p, left, timeout);
@@ -12863,6 +12913,7 @@ RexxMethod3(RexxArrayObject, socket_send, CSELF, cself, RexxStringObject, data, 
         return tlsSend(context, s->outer, p, left, timeout);
     }
     size_t sent = 0;
+    Clock::time_point sliceEnd = sliceFromNow();
     bool hasDeadline = timeout >= 0;
     Clock::time_point deadline = deadlineFrom(hasDeadline ? timeout : 0);
     while (left > 0)
@@ -12878,6 +12929,10 @@ RexxMethod3(RexxArrayObject, socket_send, CSELF, cself, RexxStringObject, data, 
         {
             sent += (size_t)n;
             left -= (size_t)n;
+            if (left > 0 && Clock::now() >= sliceEnd)
+            {
+                return againSent(context, sent, secondsLeft(hasDeadline, deadline));
+            }
             continue;
         }
         int e = lastError();
@@ -12895,7 +12950,7 @@ RexxMethod3(RexxArrayObject, socket_send, CSELF, cself, RexxStringObject, data, 
         {
             return statusResult(context, "TIMEOUT", context->StringSize(sent));
         }
-        if (w == 2)
+        if (w == 2 || (w == 1 && Clock::now() >= sliceEnd))
         {
             return againSent(context, sent, secondsLeft(hasDeadline, deadline));
         }
@@ -13109,6 +13164,7 @@ RexxMethod2(RexxArrayObject, socket_linger_wait, CSELF, cself, double, timeout)
     bool hasDeadline = timeout >= 0;
     Clock::time_point deadline = deadlineFrom(hasDeadline ? timeout : 0);
     char junk[16384];
+    Clock::time_point sliceEnd = sliceFromNow();
     for (;;)
     {
         sock_t fd = s->fd;
@@ -13119,6 +13175,12 @@ RexxMethod2(RexxArrayObject, socket_linger_wait, CSELF, cself, double, timeout)
         long n = (long)recv(fd, junk, sizeof(junk), 0);
         if (n > 0)
         {
+            if (Clock::now() >= sliceEnd)
+            {
+                return hasDeadline && Clock::now() >= deadline
+                           ? statusResult(context, "TIMEOUT")
+                           : statusResult(context, "AGAIN", context->DoubleToObject(secondsLeft(hasDeadline, deadline)));
+            }
             continue;
         }
         if (n == 0)
@@ -21617,11 +21679,15 @@ RexxMethod8(RexxArrayObject, dtls_connect, CSTRING, host, CSTRING, port, RexxArr
     c->host = hostName;
     c->accepted = true;                  // it belongs to its DTLSSocket
     fetchReset(c);
-    setPeerName(c->ssl, c->host);
+    bool named = setPeerName(c->ssl, c->host);
     SSL_set_connect_state(c->ssl);
     ep->client = c;
     h->conn = c;
     context->SetObjectVariable("CSELF", context->NewPointer(h));
+    if (!named)
+    {
+        return errorArray(context, NO_PEER_NAME, "", 0);     // oosockets.cls closes it
+    }
     {
         std::lock_guard<std::mutex> guard(ep->mu);
         driveConn(ep, c);                // the ClientHello goes out
