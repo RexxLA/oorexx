@@ -190,18 +190,32 @@ halted:
   if list~items == 0 then raise syntax 88.917 array("proxy", "must be .nil, a proxy's URL or an Array of them; found an empty Array")
   timeout = checkTimeout(connectTimeout, "viaProxy", "connectTimeout")
   started = .DateTime~new
-  last = list~last
-  -- what is wrong in any of them, before connecting to the first
-  do i = 1 to last
-    if list[i] == .nil then iterate
+  -- what is wrong in any of them, before connecting to the first; those that
+  -- cannot give Network~proxyProtection's protection are passed over
+  use = .array~new; open = .nil
+  do i = 1 to list~last
+    if list[i] == .nil then do
+      use~append(.nil)
+      iterate
+    end
     do
       x = .ProxyRoute~new(list[i], host, port, .nil)
+      use~append(list[i])
     catch c = syntax
+      if notProtected(c) then do
+        open = c
+        iterate
+      end
       if c~code == 88.917, c~additional[1] == "proxy" then
         raise syntax 88.917 array("proxy", "item" i c~additional[2])
       raise syntax (c~code) additional (c~additional)
     end
   end
+  if use~items == 0 then do
+    if tls then raise syntax 48.4 additional (open~additional)
+    raise syntax 48.3 additional (open~additional)
+  end
+  list = use; last = use~items
   do i = 1 to last
     left = timeout
     if timeout \== .nil then left = max(0.001, timeout - (.DateTime~new - started)~totalSeconds)
@@ -218,7 +232,7 @@ halted:
       if goOn then do
         if p == .nil then goOn = wordPos(c~additional[5], "SOCKET NAME") > 0
         else goOn = c~additional[1]~startsWith("no connection to the proxy:") | -
-                    c~additional[1]~startsWith("no TLS connection to the proxy:")
+                    c~additional[1]~startsWith("no TLS connection to the proxy:") | notProtected(c)
       end
       if timeout \== .nil, timeout - (.DateTime~new - started)~totalSeconds <= 0 then goOn = .false
       if \goOn then raise syntax (c~code) additional (c~additional)
@@ -345,6 +359,7 @@ halted:
     when "socks4", "socks4a" then why = self~askSocks4Proxy(route)
     otherwise why = self~askSocksProxy(route)
   end
+  if why == .nil, route~command \== "CONNECT" then return   -- TCPServerSocket's, or UDPSocket's, from here on
   if why == .nil then do
     if route~proxy~scheme == "https" then do
       self~nThroughTLS                       -- the TLS made is the proxy's; the socket has none
@@ -356,7 +371,12 @@ halted:
     return
   end
   self~nClose; closed = .true; st = "UNKNOWN"; desc = "UNKNOWN:"
-  text = why[1] "(" || route~host || ", port" route~port", through" hostAndPort(route~proxy~host, route~proxy~port)")"
+  through = "through" hostAndPort(route~proxy~host, route~proxy~port)")"
+  select
+    when route~command == "BIND" then text = why[1] "(listening" through
+    when route~port == 0 then text = why[1] "(datagrams" through
+    otherwise text = why[1] "(" || route~host || ", port" route~port"," through
+  end
   raise syntax (errorCode(self)) additional (failureItems(text, why[2], why[3], "", "PROXY"))
 halted:
   raise propagate
@@ -792,10 +812,13 @@ halted:
 -- Kerberos is offered as for an HTTP proxy; if the proxy chooses it and it
 -- cannot begin here, again without it, on a new connection; and if the proxy
 -- does not take enciphered messages, again with messages that are only signed.
+-- Kerberos is SOCKS5's only protection: with Network~proxyProtection nothing
+-- else is offered, and nothing less taken.
 ::method askSocksProxy private
   signal on halt name halted
   use arg route
   kerberos = route~proxy~user \== .nil | .Network~proxyLogon \== "NONE"
+  protection = route~protection
   encipher = .true; troubles = ""
   loop
     why = self~askSocks(route, kerberos, encipher, troubles)
@@ -803,9 +826,13 @@ halted:
     if why == .nil then return .nil
     select case why[1]
       when .nil then do                      -- Kerberos cannot begin: why
+        if protection \== "NONE" then return .array~of(tooOpen(protection, "Kerberos cannot be used here:" why[2]), "EACCES", 0)
         kerberos = .false; troubles = "; Kerberos:" why[2]
       end
-      when .false then encipher = .false
+      when .false then do                    -- so that who cuts the connection gains nothing
+        if protection == "ENCIPHERED" then return .array~of(tooOpen(protection, "the proxy does not encipher"), "EPROTO", 0)
+        encipher = .false
+      end
       otherwise return why
     end
     why = self~proxyAgain(route)
@@ -821,8 +848,10 @@ halted:
   signal on halt name halted
   use arg route, kerberos, encipher, troubles
   user = route~proxy~user
+  protected = route~protection \== "NONE"
   methods = "00"x
-  withPassword = user \== .nil & .Network~proxyBasic
+  if protected then methods = ""
+  withPassword = user \== .nil & .Network~proxyBasic & \protected
   if withPassword then methods = "02"x || methods
   if kerberos then methods = "01"x || methods
   why = self~tellProxy(route, "05"x || methods~length~d2c || methods)
@@ -833,7 +862,7 @@ halted:
   if r[2]~left(1) \== "05"x then return other
   method = r[2]~right(1)
   select
-    when method == "00"x then nop
+    when method == "00"x, \protected then nop
     when method == "01"x, kerberos then do
       why = self~socksKerberos(route, encipher)
       if why \== .nil then return why
@@ -846,6 +875,8 @@ halted:
       if r[2]~right(1) \== "00"x then
         return .array~of("the proxy did not accept the user and the password" || troubles, "EACCES", r[2]~right(1)~c2d)
     end
+    when method == "FF"x, protected then
+      return .array~of(tooOpen(route~protection, "the proxy does not take Kerberos, which is SOCKS5's only protection"), "EACCES", 255)
     when method == "FF"x, user == .nil then return .array~of("the proxy asks for a user and a password" || troubles, "EACCES", 255)
     when method == "FF"x, \withPassword then
       return .array~of("the proxy asks for authentication, and SOCKS5 would send the password in clear, but Network~proxyBasic is .false" || troubles, "EACCES", 255)
@@ -860,32 +891,27 @@ halted:
     when v6 \== .nil then address = "04"x || v6
     otherwise address = "03"x || route~address~length~d2c || route~address
   end
-  why = self~tellProxy(route, "050100"x || address || route~port~d2c(2))
+  select case route~command
+    when "BIND" then request = "050200"x || address || route~port~d2c(2)
+    -- UDP ASSOCIATE: where our datagrams will come from; behind a NAT we do not know
+    when "UDP" then request = "050300 01 00000000 0000"x
+    otherwise request = "050100"x || address || route~port~d2c(2)
+  end
+  why = self~tellProxy(route, request)
   if why \== .nil then return why
-  r = self~hearProxy(route, 4)
-  if r[1] \== "OK" then return r[2]
-  if r[2]~left(1) \== "05"x then return other
-  code = r[2]~subchar(2)~c2d
-  if code \= 0 then do
-    texts = .array~of("it failed", "its rules do not allow it", "the network cannot be reached", "the host cannot be reached", -
-      "connection refused", "it took too many hops", "it does not make connections", "it does not take this kind of address")
-    names = "SOCKS EACCES ENETUNREACH EHOSTUNREACH ECONNREFUSED EHOSTUNREACH EOPNOTSUPP EAFNOSUPPORT"
-    if code > 8 then return .array~of("the proxy could not connect: error" code, "SOCKS", code)
-    return .array~of("the proxy could not connect:" texts[code], names~word(code), code)
+  reply = ""
+  loop
+    n = socksReplyNeeds(reply, 5)
+    if n == 0 then leave
+    r = self~hearProxy(route, n)
+    if r[1] \== "OK" then return r[2]
+    reply ||= r[2]
   end
-  -- the address it connected from: read, and of no use here
-  select case r[2]~right(1)
-    when "01"x then n = 4
-    when "04"x then n = 16
-    when "03"x then do
-      r = self~hearProxy(route, 1)
-      if r[1] \== "OK" then return r[2]
-      n = r[2]~c2d
-    end
-    otherwise return other
-  end
-  r = self~hearProxy(route, n + 2)
-  if r[1] \== "OK" then return r[2]
+  -- the address it connected from is of no use here; the one it listens on, or
+  -- takes the datagrams at, is
+  r = socksReply(reply, 5, route~command)
+  if r[1] \== .nil then return r
+  if route~command \== "CONNECT" then self~listensThere(r[2], r[3])
   return .nil
 halted:
   raise propagate
@@ -900,8 +926,10 @@ halted:
   use arg route, encipher
   services = .Network~proxyService
   if services == .nil then services = "rcmd socks"     -- Dante's and curl's; the RFC's
+  kind = "SOCKS"
+  if route~command == "UDP" then kind = "SOCKSUDP"
   do service over services~makeArray(" ")
-    self~startLogon(route, "SOCKS", service)
+    self~startLogon(route, kind, service)
     r = self~logonStep(route, "")
     if r[1] \== "NO" then leave
     if \r[4] then leave
@@ -942,6 +970,8 @@ halted:
   level = self~nLogonUnwrap(logon, a[2])
   if level \== "01"x & level \== "02"x then
     return .array~of("the proxy does not protect the connection as asked (Kerberos)", "EPROTO", 0)
+  if level == "01"x, route~protection == "ENCIPHERED" then
+    return .array~of(tooOpen("ENCIPHERED", "the proxy only signs"), "EPROTO", 0)
   self~nThroughMessages(logon, level == "02"x)
   proxySigned = .true
   return .nil
@@ -985,21 +1015,93 @@ halted:
   user = route~proxy~user
   if user == .nil then user = ""
   v4 = ipv4Bytes(route~address)
-  if v4 \== .nil then request = "0401"x || route~port~d2c(2) || v4 || user || "00"x
-  else request = "0401"x || route~port~d2c(2) || "00000001"x || user || "00"x || route~address || "00"x
+  bind = route~command == "BIND"
+  if bind then command = "0402"x
+  else command = "0401"x
+  if v4 \== .nil then request = command || route~port~d2c(2) || v4 || user || "00"x
+  else request = command || route~port~d2c(2) || "00000001"x || user || "00"x || route~address || "00"x
   why = self~tellProxy(route, request)
   if why \== .nil then return why
   r = self~hearProxy(route, 8)
   if r[1] \== "OK" then return r[2]
-  code = r[2]~subchar(2)~c2d
-  if r[2]~left(1) \== "00"x | code < 90 | code > 93 then
-    return .array~of("the proxy did not answer as a SOCKS4 proxy", "EPROTO", 0)
-  select case code
-    when 90 then return .nil
-    when 91 then return .array~of("the proxy could not connect: it refused or failed", "SOCKS", code)
-    when 92 then return .array~of("the proxy could not connect: it cannot reach this machine's identd", "SOCKS", code)
-    otherwise return .array~of("the proxy could not connect: this machine's identd gave another user", "EACCES", code)
+  r = socksReply(r[2], 4, route~command)
+  if r[1] \== .nil then return r
+  if bind then self~listensThere(r[2], r[3])
+  return .nil
+halted:
+  raise propagate
+
+/* A server socket behind a SOCKS proxy (BIND: TCPServerSocket~viaProxy) has
+   this TCPSocket, the connection to the proxy. The proxy answers twice: at
+   once, with the address it listens on (listensThere), and when somebody has
+   connected (peerStep), and from then on this is the connection with that
+   peer (peerCame). */
+::method listensThere private
+  expose boundAddress boundPort
+  signal on halt name halted
+  use arg boundAddress, boundPort
+  -- "every address" is the proxy's own, as this machine sees it
+  if boundAddress == "0.0.0.0" | boundAddress == "::" then boundAddress = self~remoteAddress
+  return
+halted:
+  raise propagate
+
+-- For UDPSocket's and DTLSSocket's viaProxy: an association (nRelay), which
+-- takes this connection.
+::method nRelay package external "LIBRARY oosockets socket_relay"
+
+::attribute boundAddress package get unguarded
+::attribute boundPort package get unguarded
+
+-- Waits for the second answer, a slice at most: "OK" and its bytes; "AGAIN" and
+-- the seconds left; "TIMEOUT"; or what went wrong, then and ever after. What
+-- comes after the answer is not read: it is the peer's, TLS's perhaps. All that
+-- has been taken is in answered in the clause that takes it, so that a HALT
+-- loses nothing. Called by who holds the server's read gate.
+::method peerStep package unguarded
+  expose answered
+  signal on halt name halted
+  use arg version, timeout
+  if \var("answered") then answered = .array~new
+  loop
+    r = answeredSoFar(answered)
+    if r[1] \== "OK" then return r
+    n = socksReplyNeeds(r[2], version)
+    if n == 0 then return r
+    answered~append(self~nRecv(n, timeout))
+    r = answered~lastItem
+    if r[1] == "AGAIN" | r[1] == "TIMEOUT" then do
+      answered~delete(answered~last)       -- nothing came
+      return r
+    end
   end
+halted:
+  raise propagate
+
+-- Whether the second answer is there, or never will be.
+::method peerAnswered package unguarded
+  expose answered closed
+  signal on halt name halted
+  use arg version
+  if closed then return .true
+  if \var("answered") then return .false
+  r = answeredSoFar(answered)
+  if r[1] \== "OK" then return .true
+  return socksReplyNeeds(r[2], version) == 0
+halted:
+  raise propagate
+
+-- Somebody has connected: known by the address that the proxy says.
+::method peerCame package
+  expose name peerHost peerPort readTimeout writeTimeout tls throughAddress throughPort
+  signal on halt name halted
+  use arg address, port, secure
+  throughAddress = address; throughPort = port
+  peerHost = address; peerPort = port
+  name = hostAndPort(address, port)
+  readTimeout = .nil; writeTimeout = .nil
+  tls = secure
+  return
 halted:
   raise propagate
 
@@ -1022,7 +1124,8 @@ halted:
   raise propagate
 
 -- The next n bytes from the proxy: "OK" and them, or "ERROR" and why not.
--- No more is read, so that what the host sends stays in the stream.
+-- What the host sends stays in the stream; BIND's second answer, and the TLS
+-- that may follow it, in the system: no more than n is taken from it.
 ::method hearProxy private
   expose readTimeout
   signal on halt name halted
@@ -1030,6 +1133,24 @@ halted:
   left = route~timeLeft
   if left \== .nil, left <= 0 then
     return .array~of("ERROR", .array~of("the proxy did not answer in time", "ETIMEDOUT", 0))
+  if route~command == "BIND" then do
+    bytes = ""
+    if left == .nil then left = -1
+    loop while bytes~length < n
+      r = self~nRecv(n - bytes~length, left)
+      loop while r[1] == "AGAIN"
+        r = self~nRecv(n - bytes~length, r[2])
+      end
+      select case r[1]
+        when "OK" then bytes ||= r[2]
+        when "EOF" then return .array~of("ERROR", .array~of("the proxy closed the connection", "EOF", 0))
+        when "TIMEOUT" then return .array~of("ERROR", .array~of("the proxy did not answer in time", "ETIMEDOUT", 0))
+        otherwise return .array~of("ERROR", .array~of("the connection to the proxy failed:" r[2], r[3], r[4]))
+      end
+      if route~timeLeft \== .nil then left = max(0, route~timeLeft)
+    end
+    return .array~of("OK", bytes)
+  end
   readTimeout = left
   why = .nil
   do
@@ -1404,30 +1525,39 @@ halted:
     select then says it is ready: Rony, 4/12/2026). */
 ::method chars unguarded
   expose buffer atEnd closed st inputShut
+  signal on halt name halted
   use strict arg
   if inputShut then return 0
   if closed, self~readBusy then return 0
   if buffer \== "" then return buffer~length
   if atEnd | closed | st == "ERROR" then return 0
   return self~look("C")
+halted:
+  raise propagate
 
 /** lines: 1 while the connection can still deliver a line, 0 at its end.
     Never waits, as chars. */
 ::method lines unguarded
   expose buffer atEnd closed st inputShut
+  signal on halt name halted
   use strict arg option = "N"
   if inputShut then return 0
   if closed, self~readBusy then return 0
   if buffer \== "" then return 1
   if atEnd | closed | st == "ERROR" then return 0
   return self~look("L")
+halted:
+  raise propagate
 
 /** available: the bytes read and charIn can return without waiting; 0 if
     none have arrived, and at the end. Never waits: while a read waits in
     another activity, 0 (what arrives is that read's). */
 ::method available unguarded
+  signal on halt name halted
   use strict arg
   return self~look("A")
+halted:
+  raise propagate
 
 -- chars, lines and available: what has arrived comes into the buffer,
 -- without waiting, and then the answer. While a read is under way in
@@ -1528,7 +1658,6 @@ halted:
   expose closed st desc name linger
   use strict arg
   signal on halt name halted
-  lingering = .false
   sent = .true
   -- not behind a write under way in another activity: that write sends
   -- what was kept, and the close makes it end (its result says how)
@@ -1536,7 +1665,6 @@ halted:
   self~drainInput               -- after shutdownInput: unread bytes would reset
   failure = desc
   if sent, \closed, linger \== .nil then do
-    lingering = .true
     self~nShutdown                           -- what fails here, the wait reports
     r = self~nLingerWait(linger)
     loop while r[1] == "AGAIN"               -- see "HALT" in oosockets.cpp
@@ -1558,12 +1686,11 @@ halted:
   st = "UNKNOWN"; desc = "UNKNOWN:"
   if sent then return "READY:"
   raise notready description(name) additional(self) return (failure)
-halted:
-  if lingering then do                       -- only the wait is given up
-    self~nClose
-    closed = .true
-    st = "UNKNOWN"; desc = "UNKNOWN:"
-  end
+halted:                         -- closed all the same (Rony, 26/12/2026): what was still kept is lost
+  closed = .true
+  st = "UNKNOWN"; desc = "UNKNOWN:"
+  self~nClose
+  self~dropKept
   raise propagate
 
 /** abort: drops the connection at once (a TCP reset). What bufferOutput
@@ -1572,6 +1699,7 @@ halted:
     reading the end of the stream. "READY:". Harmless on a closed socket. */
 ::method abort unguarded
   expose closed st desc
+  signal on halt name halted
   use strict arg
   -- The state first: a read or a write waiting in another activity fails
   -- once the socket goes (nAbort), and says so (ERROR:); set after it, the
@@ -1581,6 +1709,11 @@ halted:
   self~nAbort
   self~dropKept                 -- a write under way drops it itself as it fails
   return "READY:"
+halted:                         -- dropped all the same (nAbort twice is harmless)
+  closed = .true
+  st = "UNKNOWN"; desc = "UNKNOWN:"
+  self~nAbort
+  raise propagate
 
 /** shutdownOutput: tells the peer nothing more is coming (it reads the
     end of the stream); this end can still read. */
@@ -1647,17 +1780,30 @@ halted:
   if \var("lastFailure") then return .nil
   return lastFailure~copy
 
+/** remoteAddress, remotePort: the other end's; through a proxy, the proxy's,
+    but for a connection accepted there (TCPServerSocket~viaProxy), which has
+    those of who connected, as the proxy says. */
 ::method remoteAddress unguarded
+  expose throughAddress
+  signal on halt name halted
   use strict arg
   r = self~nAddress("R")
-  if r[1] == "OK" then return r[2]
-  return ""
+  if r[1] \== "OK" then return ""
+  if var("throughAddress") then return throughAddress
+  return r[2]
+halted:
+  raise propagate
 
 ::method remotePort unguarded
+  expose throughPort
+  signal on halt name halted
   use strict arg
   r = self~nAddress("R")
-  if r[1] == "OK" then return r[3]
-  return 0
+  if r[1] \== "OK" then return 0
+  if var("throughPort") then return throughPort
+  return r[3]
+halted:
+  raise propagate
 
 ::method localAddress unguarded
   use strict arg
@@ -2369,6 +2515,7 @@ halted:
 -- returned first. Called by who holds the read gate.
 ::method arrivedSince private unguarded
   expose atEnd closed inputShut late
+  signal on halt name halted
   use arg max, looking
   if atEnd | closed | inputShut then return ""
   if var("late"), late \== .nil then return ""
@@ -2381,6 +2528,8 @@ halted:
     otherwise late = r
   end
   return ""
+halted:
+  raise propagate
 
 -- Is there an error that arrivedSince, or a poll, met? The system tells it
 -- once; the read that comes next says it, and the state is its. A poll
@@ -3243,6 +3392,7 @@ halted:
   if arg(1, "E"), arg(1)~isA(.ProxyRoute) then do   -- from viaProxy
     use strict arg route, options
     self~init:super(route)
+    if route~command == "BIND" then return   -- TLSServerSocket's: the peer is still to come
     timeout = route~timeLeft
     if timeout \== .nil then timeout = max(0, timeout)
     self~handshake(route~host, options, timeout, "TLSSocket~viaProxy")
@@ -3384,7 +3534,7 @@ halted:
   do e over identities
     e~staples = ownEntries(e~staples)
     do st over e~staples                       -- being fetched for the other: this one fetches it too
-      if st~hasIndex("BUSY") then st~busy = .false
+      if st~hasIndex("BUSY") then st~busy = 0
     end
   end
 
@@ -3397,6 +3547,7 @@ halted:
     certificate (clientCertificate), those theirs are checked with. */
 ::method trust
   expose trusts version
+  signal on halt name halted
   use strict arg file, password = ""
   file = file~string; password = password~string
   r = self~nLoad(file, password)
@@ -3407,6 +3558,9 @@ halted:
   call fileRead e
   trusts~append(e)
   version += 1
+  return
+halted:
+  raise propagate
 
 /** certificate(file [, password [, names [, response]]]): this end's
     certificate and its private key, in file: a PKCS#12 keystore with its
@@ -3457,6 +3611,7 @@ halted:
     needs OpenSSL". */
 ::method certificate
   expose identities version ocspMaxAge
+  signal on halt name halted
   use strict arg file, password = "", names = .nil, response = .nil
   file = file~string; password = password~string
   e = .directory~new
@@ -3480,7 +3635,7 @@ halted:
       end
       else if \one~isA(.OCSPResponse), one~string~lower == "fetch" then do
         st~file = .nil; st~response = .nil; st~fetch = .true
-        st~busy = .false; st~problem = ""
+        st~busy = 0; st~problem = ""
         r = self~fetchSetup(st, e)
         if r[1] == "NOSOURCE" then
           raise syntax 88.938 array('"fetch"', .Certificate~new(r[3])~subject", which" r[2]~substr(4), "a file or an OCSPResponse")
@@ -3504,10 +3659,14 @@ halted:
   end
   identities~append(e)
   version += 1
+  return
+halted:
+  raise propagate
 
 -- Reads a certificate's file into e (its bytes, the certificate, the names
 -- it is for): "" if it can be used, else why not (e unchanged).
 ::method identityRead private
+  signal on halt name halted
   use arg e
   bytes = fileBytes(e~file)
   if bytes[1] \== "OK" then return bytes[2]
@@ -3517,8 +3676,11 @@ halted:
   e~data = bytes[2]; e~der = r[2]
   call fileRead e
   return ""
+halted:
+  raise propagate
 
 ::method stapleFor private
+  signal on halt name halted
   use arg e, place
   r = self~nOcspFor(e~data, e~password, place, self~trusted)
   if r[1] == "ERROR" then do
@@ -3528,6 +3690,8 @@ halted:
   issuer = .nil
   if r[4] \== "" then issuer = .Certificate~new(r[4])
   return .array~of(.Certificate~new(r[3]), issuer)
+halted:
+  raise propagate
 
 ::method staples package
   expose identities
@@ -3587,9 +3751,12 @@ halted:
 -- else limits a server's, and a responder that never stops sending would
 -- hold it for ever (Rony's S3, 15/12/2026).
 ::method serverFetchLimit private
+  signal on halt name halted
   limit = self~onlineRevocationTimeout
   if limit == .nil then limit = 10
   return limit
+halted:
+  raise propagate
 
 /* fetchStaples: fetches the responses to staple that are due
    (certificate's "fetch"), each from its responders in turn (the
@@ -3627,44 +3794,63 @@ halted:
       self~stapleFetched(st, got, from, why)
       done = .true
     finally
-      if \done then self~stapleFetched(st, .nil, from, "halted")
+      if \done then st~busy = 0                -- a HALT is no failure: it stays due
     end
   end
   return
-halted:
+halted:                                      -- what is left is due as before
+  if var("jobs") then do st over jobs
+    st~busy = 0
+  end
   raise propagate
 
--- The responses to staple that are due, each marked as being fetched.
+-- The responses to staple that are due, each marked as being fetched. busy is
+-- until when the mark counts, later than its fetching can last: fetchStaples
+-- takes its marks away at a HALT, but one may end it anywhere, and what it
+-- left marked is due again then (Rony, 25/12/2026).
 ::method staplesDue private
   expose identities
+  signal on halt name halted
   numeric digits 20
   now = .DateTime~new~toTimeZone(0)~fullDate
   jobs = .array~new
   do e over identities
     do st over e~staples
       if \st~hasIndex("FETCH") then iterate
-      if st~busy | st~urls~items == 0 | st~due > now then iterate
-      st~busy = .true
+      if st~busy > now | st~urls~items == 0 | st~due > now then iterate
       jobs~append(st)
+      st~busy = now + (self~serverFetchLimit + 5) * 1000000
     end
   end
   return jobs
+halted:
+  if var("jobs") then do st over jobs
+    st~busy = 0
+  end
+  raise propagate
 
 /* stapleTick: called by a server while it waits in accept, every slice:
    when a response to staple is due, fetches it in a short-lived activity,
    which ends when it is fetched (within serverFetchLimit); the server
    makes its context again at its next slice (renew). */
 ::method stapleTick package unguarded
+  signal on halt name halted
   wait = self~nextStapleDue
   if wait == .nil then return
   if wait > 0 then return
   reply                                      -- the rest in an activity of its own, which ends here
+  signal on halt name ended                  -- no one to pass it on to
   self~fetchStaples
+ended:
+  return
+halted:
+  raise propagate
 
 /* nextStapleDue: the seconds until a response to staple is next due
    (fetchStaples), 0 if one is now; .nil if none is to be fetched. */
 ::method nextStapleDue package
   expose identities
+  signal on halt name halted
   numeric digits 20
   now = .DateTime~new~toTimeZone(0)~fullDate
   next = .nil
@@ -3673,22 +3859,25 @@ halted:
       if \st~hasIndex("FETCH") then iterate
       if st~urls~items == 0 then iterate
       due = st~due
-      if st~busy then due = now + 1000000     -- being fetched: look again in a second
+      if st~busy > now then due = now + 1000000     -- being fetched: look again in a second
       if next == .nil then next = due
       else next = min(next, due)
     end
   end
   if next == .nil then return .nil
   return max(0, (next - now) / 1000000)
+halted:
+  raise propagate
 
 -- What fetching st gave: data (the response's bytes; .nil if none came),
 -- from the responder at url; why, if none.
 ::method stapleFetched private
   expose version ocspMaxAge
+  signal on halt name halted
   use arg st, data, url, why
   numeric digits 20
   now = .DateTime~new~toTimeZone(0)~fullDate
-  st~busy = .false
+  st~busy = 0
   if data \== .nil then do
     r = .nil
     do
@@ -3720,6 +3909,8 @@ halted:
       st~response = r
       st~fetchedAt = utcText(.DateTime~new~toTimeZone(0))
       st~problem = ""
+      version += 1
+      -- when it is due, last: a HALT before leaves it due (it is fetched again)
       -- half its validity (ocspMaxAge without nextUpdate), a minute at least
       this = d~thisUpdate~fullDate
       if d~nextUpdate \== .nil then till = d~nextUpdate~fullDate
@@ -3727,7 +3918,6 @@ halted:
       st~due = max(this + (till - this) % 2, now + 60000000)
       wait = stapleTestRefresh()
       if wait \== .nil then st~due = now + wait * 1000000
-      version += 1
       return
     end
   end
@@ -3746,6 +3936,9 @@ halted:
   wait = stapleTestRefresh()
   if wait == .nil then wait = 300
   st~due = now + wait * 1000000
+  return
+halted:
+  raise propagate
 
 /** revocationList(source): checks the peer's chain against the revocation
     lists in source, a file (DER, or PEM with any number of lists, "X509
@@ -3764,6 +3957,7 @@ halted:
     and does not verify its signature, is a SYNTAX condition, 48.4. */
 ::method revocationList
   expose lists version
+  signal on halt name halted
   use strict arg source
   e = .directory~new
   if source~isA(.RevocationList) then do
@@ -3782,11 +3976,15 @@ halted:
   end
   lists~append(e)
   version += 1
+  return
+halted:
+  raise propagate
 
 /** revocationLists: the RevocationList objects in use, an Array (for each
     file, those last read well). */
 ::method revocationLists
   expose lists
+  signal on halt name halted
   use strict arg
   self~refresh
   all = .array~new
@@ -3796,6 +3994,8 @@ halted:
     end
   end
   return all
+halted:
+  raise propagate
 
 /** problems: an Array of texts, one for each file this TLSOptions names
     that has changed and could not be used ("cannot use server.p12: the
@@ -3804,6 +4004,7 @@ halted:
     none. A file that later reads well takes its text off. */
 ::method problems
   expose trusts identities lists
+  signal on halt name halted
   use strict arg
   self~refresh
   texts = .array~new
@@ -3826,18 +4027,24 @@ halted:
     if text \== "" then texts~append(text)
   end
   return texts
+halted:
+  raise propagate
 
 -- How many times what it says has changed (its files read again): a
 -- server makes its context again when this changes.
 ::method version package
   expose version
+  signal on halt name halted
   self~refresh
   return version
+halted:
+  raise propagate
 
 -- Looks at its files, at most once a second: each one that has changed,
 -- and has been left alone for a second, is read again (see above).
 ::method refresh private
   expose trusts identities lists version lastLook
+  signal on halt name halted
   numeric digits 20                          -- microseconds since the year 1
   now = .DateTime~new~fullDate
   if now - lastLook < 1000000 then return
@@ -3888,6 +4095,9 @@ halted:
       else call fileRefused e, why
     end
   end
+  return
+halted:
+  raise propagate
 
 /** The first certificate's file and password, as an array, or .nil if
     none was given (for TLSServerSocket and startTLSServer). */
@@ -3930,6 +4140,7 @@ halted:
 /** The certificates trusted, as an array of DER strings (a copy). */
 ::method trusted
   expose trusts
+  signal on halt name halted
   use strict arg
   all = .array~new
   do e over trusts
@@ -3938,6 +4149,8 @@ halted:
     end
   end
   return all
+halted:
+  raise propagate
 
 /** clientCertificate: whether a server asks its clients for a certificate
     (mutual TLS): "none" (the default), it does not; "request", it asks,
@@ -3993,6 +4206,7 @@ halted:
 ::method settings package
   expose minVersion maxVersion identities clientCertificate protocols lists ocspStapling ocspMaxAge onlineRevocation -
          fetchIntermediates
+  signal on halt name halted
   self~refresh
   file = ""; password = ""
   if identities~items > 0 then do
@@ -4015,12 +4229,15 @@ halted:
   l = self~listSettings
   return .array~of(self~trusted, minVersion, file, password, clientCertificate, protocols~copy, ids, l[8], l[9], -
                    ocspStapling, ocspMaxAge, onlineRevocation, (fetchIntermediates == .true)~string, maxVersion)
+halted:
+  raise propagate
 
 -- settings' [1] (the trusted certificates), [8] (the revocation lists, each
 -- with its file's problem) and [9] (their files' certificates), the others
 -- .nil: what the native layer checks a certificate against (nStapleCheck).
 ::method listSettings private
   expose lists
+  signal on halt name halted
   listed = .array~new; certs = .array~new
   do e over lists
     problem = ""
@@ -4035,6 +4252,8 @@ halted:
   a = .array~new(9)
   a[1] = self~trusted; a[8] = listed; a[9] = certs
   return a
+halted:
+  raise propagate
 
 /** ocspStapling: whether a client asks the server to staple an OCSP
     response (RFC 6960, 6066), which says its certificate has not been
@@ -4253,6 +4472,7 @@ plain:
     condition, 88.917. */
 ::method init
   expose der subject issuer notBefore notAfter names serial fingerprint
+  signal on halt name halted
   use strict arg data
   der = data~string
   begin = "-----BEGIN CERTIFICATE-----"
@@ -4271,6 +4491,8 @@ plain:
   return
 notOne:
   raise syntax 88.917 array("data", "must be a certificate (DER or PEM)")
+halted:
+  raise propagate
 
 /** The subject, whom the certificate is for, as a distinguished name in
     RFC 4514's form: "CN=www.example.org,O=Example,C=AT". */
@@ -4331,6 +4553,7 @@ notOne:
 --     issuer, validity, subject, subjectPublicKeyInfo, ..., [3] extensions }
 ::method read private
   expose der subject issuer notBefore notAfter names serial
+  signal on halt name halted
   t = derItem(der, 1)
   if t == .nil then return .false
   if t~tag \== "30" | t~next \== der~length + 1 then return .false
@@ -4386,6 +4609,8 @@ notOne:
     end
   end
   return .true
+halted:
+  raise propagate
 
 
 /*============================================================================*/
@@ -4425,6 +4650,7 @@ notOne:
     PEM: "X509 CRL"). A file that cannot be read, or has no list, is a
     SYNTAX condition, 48.4. */
 ::method read class
+  signal on halt name halted
   use strict arg file
   e = .directory~new
   e~file = file~string
@@ -4433,12 +4659,15 @@ notOne:
   if why \== "" then
     raise syntax 48.4 additional (failureItems("cannot use" e~file":" why, "", 0, "", "TLS"))
   return e~lists[1]
+halted:
+  raise propagate
 
 /** new(data): the list in data, a string: its DER bytes, or PEM (the first
     list of it, "X509 CRL"). What is not a revocation list is a SYNTAX
     condition, 88.917. */
 ::method init
   expose der issuer thisUpdate nextUpdate number deltaOf scope
+  signal on halt name halted
   use strict arg data
   der = data~string
   if der~pos("-----BEGIN") > 0 then do
@@ -4461,6 +4690,8 @@ notOne:
   return
 notOne:
   raise syntax 88.917 array("data", "must be a revocation list (DER or PEM)")
+halted:
+  raise propagate
 
 ::method uninit
   self~nFree
@@ -4500,6 +4731,7 @@ notOne:
     invalidityDate (.nil if none) and issuer (the certificate's issuer;
     another one's in an indirect list); .nil if the list does not name it. */
 ::method entry
+  signal on halt name halted
   use strict arg serial
   s = serial~string~changeStr(":", "")~space(0)
   if s == "" | \s~dataType("X") then
@@ -4516,6 +4748,8 @@ notOne:
   if r[5] == "" then d~issuer = self~issuer
   else d~issuer = distinguishedName(r[5], derItem(r[5], 1))
   return d
+halted:
+  raise propagate
 
 /** isRevoked(serial): .true if the list names the certificate as revoked
     (a delta list's removeFromCRL does not: it takes one off hold). */
@@ -4555,6 +4789,7 @@ notOne:
 --     nextUpdate OPTIONAL, revokedCertificates OPTIONAL, [0] crlExtensions OPTIONAL }
 ::method readHeader private
   expose der issuer thisUpdate nextUpdate number deltaOf scope
+  signal on halt name halted
   t = derItem(der, 1)
   if t == .nil then return .false
   if t~tag \== "30" | t~next \== der~length + 1 then return .false
@@ -4597,6 +4832,8 @@ notOne:
     end
   end
   return .true
+halted:
+  raise propagate
 
 
 /*============================================================================*/
@@ -4626,6 +4863,7 @@ notOne:
     -respout" writes it). A file that cannot be read, or holds no response,
     is a SYNTAX condition, 48.4. */
 ::method read class
+  signal on halt name halted
   use strict arg file
   bytes = fileBytes(file~string)
   if bytes[1] \== "OK" then
@@ -4637,16 +4875,22 @@ notOne:
     raise syntax 48.4 additional (failureItems("cannot use" file": not an OCSP response", "", 0, "", "TLS"))
   end
   return r
+halted:
+  raise propagate
 
 /** new(data): the response in data, its DER bytes. What is not an OCSP
     response is a SYNTAX condition, 88.917. */
 ::method init
   expose der status responder producedAt certificates responses
+  signal on halt name halted
   use strict arg data
   der = data~string
   status = ""; responder = ""; producedAt = .nil; certificates = .array~new; responses = .array~new
   if \self~readAll then
     raise syntax 88.917 array("data", "must be an OCSP response (DER)")
+  return
+halted:
+  raise propagate
 
 /** Its status, the responder's answer as a whole: "successful", or
     "malformedRequest", "internalError", "tryLater", "sigRequired",
@@ -4701,6 +4945,7 @@ notOne:
     with. */
 ::method statusOf
   expose responses checkedFor checkedIssuer
+  signal on halt name halted
   use strict arg certificate, issuer = .nil
   if \certificate~isA(.Certificate) then
     raise syntax 88.914 array("certificate", "Certificate")
@@ -4729,12 +4974,15 @@ notOne:
     return d~copy
   end
   return .nil
+halted:
+  raise propagate
 
 -- Whether it has expired for a client that takes maxAge seconds for one
 -- without nextUpdate: every answer's nextUpdate has gone (or its
 -- thisUpdate is older than maxAge). One that is not successful has.
 ::method expired package
   expose status responses
+  signal on halt name halted
   use arg maxAge = 86400
   numeric digits 20                          -- microseconds since the year 1
   if status \== "successful" | responses~items == 0 then return .true
@@ -4746,6 +4994,8 @@ notOne:
     else if now - d~thisUpdate~fullDate <= maxAge * 1000000 then return .false
   end
   return .true
+halted:
+  raise propagate
 
 /** "OCSP response of" its responder. */
 ::method string
@@ -4763,6 +5013,7 @@ notOne:
 --     producedAt, responses SEQUENCE OF SingleResponse, [1] extensions OPTIONAL }
 ::method readAll private
   expose der status responder producedAt certificates responses
+  signal on halt name halted
   t = derItem(der, 1)
   if t == .nil then return .false
   if t~tag \== "30" | t~next \== der~length + 1 then return .false
@@ -4827,6 +5078,8 @@ notOne:
     responses~append(d)
   end
   return .true
+halted:
+  raise propagate
 
 -- One SingleResponse (RFC 6960, 4.2.1) as a Directory (see responses);
 -- .nil if it is not one.
@@ -4834,6 +5087,7 @@ notOne:
 --     nextUpdate [0] EXPLICIT OPTIONAL, [1] extensions OPTIONAL }
 --   CertID ::= SEQUENCE { hashAlgorithm, issuerNameHash, issuerKeyHash, serialNumber }
 ::routine singleResponse
+  signal on halt name halted
   use arg der, one
   if one~tag \== "30" then return .nil
   f = derItems(der, one~start, one~length)
@@ -4890,10 +5144,13 @@ notOne:
     if d~nextUpdate == .nil then return .nil
   end
   return d
+halted:
+  raise propagate
 
 -- An OID's bytes in numbers ("1.2.840.113549"), as attributeName writes
 -- one it does not know.
 ::routine oidText
+  signal on halt name halted
   use arg v
   numeric digits max(20, v~length * 3)       -- an arc may be a UUID, of 128 bits
   out = ""
@@ -4909,11 +5166,14 @@ notOne:
     end
   end
   return out
+halted:
+  raise propagate
 
 -- What a certificate's CertID hashes (RFC 6960, 4.1.1): its subject (the
 -- Name's DER) and its public key (the BIT STRING's bits), an Array; .nil
 -- if der is not a certificate.
 ::routine certIdParts
+  signal on halt name halted
   use arg der
   t = derItem(der, 1)
   if t == .nil then return .nil
@@ -4929,10 +5189,13 @@ notOne:
   if spki == .nil then return .nil
   if spki~items \== 2 | spki[2]~tag \== "03" | spki[2]~length < 1 then return .nil
   return .array~of(der~substr(subject~at, subject~next - subject~at), spki[2]~value(der)~substr(2))
+halted:
+  raise propagate
 
 -- The issuer field of the certificate der (its Name, as DER), as an OCSP
 -- CertID hashes it (RFC 6960 4.1.1); .nil if it cannot be read.
 ::routine certIssuerField
+  signal on halt name halted
   use arg der
   t = derItem(der, 1)
   if t == .nil then return .nil
@@ -4945,6 +5208,8 @@ notOne:
   if items~items < i + 3 then return .nil
   f = items[i + 2]
   return der~substr(f~at, f~next - f~at)
+halted:
+  raise propagate
 
 
 -- One item of DER (tag, length, value) in a string.
@@ -4964,6 +5229,7 @@ notOne:
 
 -- The item at p of d; .nil if there is none whole.
 ::routine derItem
+  signal on halt name halted
   use arg d, p
   if p + 1 > d~length then return .nil
   at = p
@@ -4979,10 +5245,13 @@ notOne:
   end
   if p + l - 1 > d~length then return .nil
   return .DerItem~new(at, tag, p, l, p + l)
+halted:
+  raise propagate
 
 -- The items that fill the length bytes of d from p, as an array; .nil if
 -- they do not fill them exactly.
 ::routine derItems
+  signal on halt name halted
   use arg d, p, length
   items = .array~new
   stop = p + length
@@ -4994,11 +5263,14 @@ notOne:
     p = t~next
   end
   return items
+halted:
+  raise propagate
 
 -- A Name (RFC 5280), a SEQUENCE of sets of attribute and value, as RFC
 -- 4514 writes it: the last first, "CN=localhost,O=Example"; .nil if it is
 -- not one.
 ::routine distinguishedName
+  signal on halt name halted
   use arg d, name
   if name~tag \== "30" then return .nil
   sets = derItems(d, name~start, name~length)
@@ -5029,10 +5301,13 @@ notOne:
     if i > 1 then text = text","
   end
   return text
+halted:
+  raise propagate
 
 -- An attribute's name: the short ones of RFC 4514 and, for the other types
 -- certificates use, OpenSSL's; else its object identifier in numbers.
 ::routine attributeName
+  signal on halt name halted
   use arg oid
   hex = oid~c2x
   select case hex
@@ -5061,12 +5336,15 @@ notOne:
     otherwise nop
   end
   return oidText(oid)
+halted:
+  raise propagate
 
 -- An attribute's value as RFC 4514 writes it: its text in UTF-8, the
 -- characters with a meaning there escaped, and the control characters
 -- (below 32, and 127) as "\" and two hexadecimal digits, so that a name is
 -- always one line; what is not a string, "#" and its bytes in hexadecimal.
 ::routine attributeValue
+  signal on halt name halted
   use arg d, item
   v = item~value(d)
   select case item~tag
@@ -5088,9 +5366,12 @@ notOne:
     end
   end
   return out
+halted:
+  raise propagate
 
 -- The characters of v, each of size bytes (big-endian), as UTF-8.
 ::routine utf8Of
+  signal on halt name halted
   use arg v, size
   out = ""
   do i = 1 to v~length - size + 1 by size
@@ -5105,10 +5386,13 @@ notOne:
     end
   end
   return out
+halted:
+  raise propagate
 
 -- UTCTime ("17", YYMMDDHHMMSSZ: 50 to 99 are 19xx) or GeneralizedTime
 -- ("18", YYYYMMDDHHMMSSZ) as a .DateTime in UTC; .nil if it is neither.
 ::routine derTime
+  signal on halt name halted
   use arg tag, v
   select
     when tag == "17", v~length == 13 then do
@@ -5126,6 +5410,8 @@ notOne:
   return .DateTime~new(year, month, day, hours, minutes, seconds, 0, 0)
 notOne:
   return .nil
+halted:
+  raise propagate
 
 -- An address of a certificate's alternative names, 4 or 16 bytes, as text
 -- ("127.0.0.1", "::1": RFC 5952); "" for any other length.
@@ -5183,15 +5469,90 @@ notOne:
 ::method nAddress private unguarded external "LIBRARY oosockets sock_address"
 ::method nBufferSize private unguarded external "LIBRARY oosockets sock_buffer_size"
 ::method nOption    private unguarded external "LIBRARY oosockets sock_option"
+::method nThrough private external "LIBRARY oosockets server_through"
+::method nServeTLS private unguarded external "LIBRARY oosockets server_serve_tls"
 ::method optionWho  private unguarded
   return "TCPServerSocket"
+
+/** viaProxy(proxy [, peer [, connectTimeout]]) (class method): a server socket
+    that listens at a SOCKS proxy (its BIND: see TCPSocket~viaProxy for its
+    URL), so that somebody outside can connect to this program. localAddress
+    and localPort are where the proxy listens: what the other side is to be
+    told. peer, a host, is the only one that may connect; without it, or .nil,
+    anyone. The proxy gives one connection for each request: accept returns
+    it (its remoteAddress and remotePort are the peer's, as the proxy says)
+    and another accept is a SYNTAX condition, 48.3. proxy .nil: a server
+    socket of this machine, on every address and a port that is free, which
+    takes as many as come (from peer only). Or an Array of them
+    (Network~proxiesFor's): those that are no SOCKS proxies are passed over,
+    and the next one is tried when one cannot be reached, or does not listen
+    for others; connectTimeout is for it all. */
+::method viaProxy class unguarded
+  signal on halt name halted
+  use strict arg proxy, peer = .nil, connectTimeout = .nil
+  return self~viaBind(proxy, peer, connectTimeout, .array~new)
+halted:
+  raise propagate
+
+-- viaProxy's, a TLSServerSocket's too: options is an Array with its TLSOptions
+-- (empty for a TCPServerSocket).
+::method viaBind class private unguarded
+  signal on halt name halted
+  use arg proxy, peer, connectTimeout, options
+  timeout = checkTimeout(connectTimeout, "viaProxy", "connectTimeout")
+  started = .DateTime~new
+  if options~items == 0 then code = 48.3
+  else code = 48.4
+  if peer \== .nil then call checkBindPeer peer
+  use = proxiesWith(proxy, "BIND", code)
+  last = use~items
+  do i = 1 to last
+    left = timeout
+    if timeout \== .nil then left = max(0.001, timeout - (.DateTime~new - started)~totalSeconds)
+    p = use[i]
+    do
+      if p == .nil then do
+        if options~items == 0 then s = self~new(0)
+        else s = self~new(0, options[1])
+        if peer \== .nil then do
+          do
+            only = .Network~resolve(peer, left)
+          catch c = syntax
+            s~close
+            raise syntax (code) additional (c~additional)
+          end
+          s~onlyFrom(only)
+        end
+        return s
+      end
+      route = .ProxyRoute~new(p, peer, 0, left, code, .nil, "BIND")
+      if options~items == 0 then return self~new(route)
+      return self~new(route, options[1])
+    catch c = syntax
+      goOn = i < last & anotherProxyMay(p, c)
+      if timeout \== .nil, timeout - (.DateTime~new - started)~totalSeconds <= 0 then goOn = .false
+      if \goOn then raise syntax (c~code) additional (c~additional)
+    end
+  end
+halted:
+  raise propagate
 
 /** new(port [, address [, backlog]]): listens. port 0 asks the system for
     a free one (see localPort). Without an address, on every address,
     IPv6 and IPv4. */
 ::method init
-  expose port closed acceptTimeout where
+  expose port closed acceptTimeout where through waiting waitsAt
   signal on halt name halted
+  if arg(1, "E"), arg(1)~isA(.ProxyRoute) then do   -- from viaProxy
+    use strict arg route
+    closed = .false; acceptTimeout = .nil
+    self~nThrough                              -- no socket of its own
+    waiting = self~connectionThrough(route)    -- the connection to the proxy, until accept gives it
+    through = route
+    port = waiting~boundPort; waitsAt = waiting~boundAddress
+    where = waiting~boundAddress", port" port", through" hostAndPort(route~proxy~host, route~proxy~port)
+    return
+  end
   if arg(1, "E"), arg(1)~isA(.Pointer) then do  -- a UnixServerSocket's (P16), or adopted (P13)
     use strict arg pointer, unixPath = .nil
     self~nServerAdopt(pointer)
@@ -5233,6 +5594,97 @@ notOne:
 halted:
   raise propagate
 
+-- The connection to the proxy that is to listen for this server.
+::method connectionThrough private
+  signal on halt name halted
+  use arg route
+  return .TCPSocket~new(route)
+halted:
+  raise propagate
+
+-- What a server socket behind a proxy has: the ProxyRoute, or .nil.
+::method isThrough private unguarded
+  expose through
+  return var("through")
+
+-- select: the socket the system is to be asked about, for this server; .nil, none.
+::method waitedOn package unguarded
+  expose through waiting
+  if \var("through") then return self
+  return waiting
+
+-- select: what the proxy has said comes in, without waiting, unless an accept
+-- in another activity is waiting for it.
+::method hearNow package unguarded
+  expose through waiting
+  signal on halt name halted
+  if \var("through") then return
+  if \self~tryEnterRead(.context) then return
+  do
+    if waiting \== .nil then waiting~peerStep(socksVersion(through), 0)
+  finally
+    self~leaveRead(.context)
+  end
+  return
+halted:
+  self~leaveRead(.context)
+  raise propagate
+
+-- viaProxy without a proxy, with a peer: the addresses that may connect.
+::method onlyFrom package
+  expose allowed
+  use arg allowed
+
+-- accept, behind a proxy: the second answer of BIND. The read gate is held.
+::method acceptThrough private unguarded
+  expose through waiting where closed
+  signal on halt name halted
+  use arg timeout
+  if waiting == .nil then
+    raise syntax (errorCode(self)) additional (failureItems("the proxy gives a server socket one connection, and this one has had its own (accepting on" where || ")", "EINVAL", 0, "", "PROXY"))
+  version = socksVersion(through)
+  s = waiting
+  r = s~peerStep(version, timeout)
+  loop while r[1] == "AGAIN"                 -- see "HALT" in oosockets.cpp
+    self~acceptWaiting
+    r = s~peerStep(version, r[2])
+  end
+  if closed then                             -- by another activity: the systems say it each in its way
+    raise syntax (errorCode(self)) additional (failureItems("the server socket is closed (" || where || ")", "EBADF", 0, "", "SOCKET"))
+  if r[1] == "TIMEOUT" then return .nil
+  if r[1] == "OK" then do
+    r = socksReply(r[2], version, "BIND")
+    if r[1] == .nil then do
+      who = r[2]; whosePort = r[3]
+      if \through~mayConnect(who) then
+        r = .array~of("the proxy let another one connect," hostAndPort(who, whosePort), "EACCES", 0)
+      else do
+        secure = self~serveThrough(s)
+        s~peerCame(who, whosePort, secure)
+        waiting = .nil
+        return s
+      end
+    end
+    else r[1] = r[1]~changeStr("the proxy could not listen:", "the proxy got no connection:")
+    layer = "PROXY"; system = ""
+  end
+  else if r[1] == "EOF" then do
+    r = .array~of("the proxy closed the connection", "EOF", 0); layer = "PROXY"; system = ""
+  end
+  else do
+    layer = r[6]; system = r[5]
+    r = .array~of(r[2], r[3], r[4])
+  end
+  waiting = .nil
+  s~close
+  raise syntax (errorCode(self)) additional (failureItems(r[1] "(accepting on" where || ")", r[2], r[3], system, layer))
+halted:
+  raise propagate
+
+-- What the connection that came needs: nothing. Returns whether it is TLS's.
+::method serveThrough private unguarded
+  return .false
+
 ::method uninit
   self~nFree
 
@@ -5255,7 +5707,7 @@ halted:
     (OpenBSD, DragonFly), the first one's: see handles. */
 ::method handle unguarded
   use strict arg
-  h = self~nHandles
+  h = self~handles
   if h~items == 0 then return .nil
   return h[1]
 
@@ -5263,8 +5715,16 @@ halted:
     for each address of a name (or two for every address on OpenBSD and
     DragonFly, where no socket takes IPv6 and IPv4); empty once closed. */
 ::method handles unguarded
+  expose through waiting
+  signal on halt name halted
   use strict arg
+  if var("through") then do                  -- behind a proxy: the connection to it
+    if waiting == .nil then return .array~new
+    return waiting~handles
+  end
   return self~nHandles
+halted:
+  raise propagate
 
 /** detach: the handle, which the server gives up without closing it (see
     TCPSocket~detach): the server is closed, the socket is not. Of a server
@@ -5277,6 +5737,8 @@ halted:
   do
     if closed then
       raise syntax 48.3 additional (failureItems("the server socket is closed (" || where || ")", "EBADF", 0, "", "SOCKET"))
+    if self~isThrough then
+      raise syntax 48.3 additional (failureItems("cannot detach: the server socket is the proxy's (" || where || ")", "EINVAL", 0, "", "PROXY"))
     r = self~nDetach
     if r[1] \== "OK" then
       raise syntax 48.3 additional (failureItems("cannot detach:" r[2] "(" || where || ")", r[3], r[4], r[5], r[6]))
@@ -5298,7 +5760,7 @@ halted:
   return
 
 ::method accept unguarded
-  expose closed acceptTimeout where
+  expose closed acceptTimeout where allowed
   use strict arg
   signal on halt name halted
   if closed then
@@ -5307,10 +5769,19 @@ halted:
   if timeout == .nil then timeout = -1
   self~enterRead(.context)                             -- one accept at a time: see ReadGate
   do
-    r = self~nAccept(timeout)
-    loop while r[1] == "AGAIN"               -- see "HALT" in oosockets.cpp
-      self~acceptWaiting
-      r = self~nAccept(r[2])
+    if self~isThrough then return self~acceptThrough(timeout)
+    started = .DateTime~new
+    loop
+      r = self~nAccept(timeout)
+      loop while r[1] == "AGAIN"             -- see "HALT" in oosockets.cpp
+        self~acceptWaiting
+        r = self~nAccept(r[2])
+      end
+      if r[1] \== "OK" | \var("allowed") then leave
+      s = self~accepted(r[2])                -- viaProxy's peer, without a proxy
+      if allowed~hasItem(s~remoteAddress) then return s
+      s~abort
+      if acceptTimeout \== .nil then timeout = max(0, acceptTimeout - (.DateTime~new - started)~totalSeconds)
     end
   finally
     self~leaveRead(.context)
@@ -5327,11 +5798,18 @@ halted:
   raise propagate
 
 ::method close unguarded
-  expose closed
+  expose closed through waiting
+  signal on halt name halted
   use strict arg
+  closed = .true                -- first: an accept it wakes must see it
+  if var("through"), waiting \== .nil then waiting~close
   self~nClose
-  closed = .true
   return "READY:"
+halted:                         -- closed all the same (nClose twice is harmless)
+  closed = .true
+  if var("through"), waiting \== .nil then waiting~close
+  self~nClose
+  raise propagate
 
 -- The TCPSocket for an accepted connection.
 ::method accepted private
@@ -5349,29 +5827,63 @@ halted:
   raise propagate
 
 ::method readyNow package unguarded
-  expose closed
-  return closed
+  expose closed through waiting
+  signal on halt name halted
+  use arg mode
+  if closed then return .true
+  if \var("through") then return .false
+  if mode \== "R" & mode \== "L" then return .false
+  if self~readBusy then return .false
+  if waiting == .nil then return .true
+  return waiting~peerAnswered(socksVersion(through))
+halted:
+  raise propagate
 
+/** localAddress, localPort: where it listens; behind a proxy, where the proxy
+    does. */
 ::method localAddress unguarded
+  expose closed through waitsAt
+  signal on halt name halted
   use strict arg
+  if var("through") then do
+    if closed then return ""
+    return waitsAt
+  end
   r = self~nAddress("L")
   if r[1] == "OK" then return r[2]
   return ""
+halted:
+  raise propagate
 
 ::method localPort unguarded
+  expose closed through port
+  signal on halt name halted
   use strict arg
+  if var("through") then do
+    if closed then return 0
+    return port
+  end
   r = self~nAddress("L")
   if r[1] == "OK" then return r[3]
   return 0
+halted:
+  raise propagate
 
 /** localAddresses (P15): an Array of the addresses the server listens on,
     localAddress's first: one, unless the server was made with a name that
     has several ("localhost": ::1 and 127.0.0.1). Empty once closed. */
 ::method localAddresses unguarded
+  signal on halt name halted
   use strict arg
+  if self~isThrough then do
+    if self~localAddress == "" then return .array~new
+    return .array~of(self~localAddress)
+  end
   r = self~nAddress("A")
   if r[1] == "OK" then return r[2]
   return .array~new
+halted:
+  raise propagate
 
 /** Seconds accept may wait; .nil, the default: as long as it takes. */
 ::attribute acceptTimeout get unguarded
@@ -5423,6 +5935,7 @@ halted:
 ::method optionOfMine private unguarded
   expose acceptTimeout
   use arg name, set, value
+  if self~isThrough then raise syntax 88.938 array("option", "a server socket behind a proxy", "the TCPSocket that accept returns")
   select case name
     when "SO_RCVTIMEO" then return optionMilliseconds("TCPServerSocket", name, set, acceptTimeout, "acceptTimeout")
     when "SO_SNDTIMEO" then return optionMilliseconds("TCPServerSocket", name, set, .nil, "")
@@ -5454,6 +5967,7 @@ halted:
 ::method bufferSize private unguarded
   expose closed where
   use arg which, bytes
+  if self~isThrough then raise syntax 88.938 array("A buffer's size", "a server socket behind a proxy", "the TCPSocket that accept returns")
   if closed then
     raise syntax (errorCode(self)) additional (failureItems("the server socket is closed (" || where || ")", "EBADF", 0, "", "SOCKET"))
   r = self~nBufferSize(which, bytes)
@@ -5484,17 +5998,37 @@ halted:
 
 ::method nTLS private external "LIBRARY oosockets server_tls"
 
+/** viaProxy(proxy, options [, peer [, connectTimeout]]) (class method): as
+    TCPServerSocket's; options as for new. The TLS is with who connects: the
+    proxy only passes it on. */
+::method viaProxy class unguarded
+  signal on halt name halted
+  use strict arg proxy, options, peer = .nil, connectTimeout = .nil
+  call serverSettings options, "TLSServerSocket~viaProxy"
+  return self~viaBind(proxy, peer, connectTimeout, .array~of(options))
+halted:
+  raise propagate
+
 ::method init
   expose options version
+  signal on halt name halted
+  listening = .false
   if arg(1, "E"), arg(1)~isA(.Pointer) then do  -- adopt (P13)
     use strict arg pointer, options
     settings = serverSettings(options, "TLSServerSocket~adopt")
     self~init:super(pointer)
+    listening = .true
+  end
+  else if arg(1, "E"), arg(1)~isA(.ProxyRoute) then do   -- from viaProxy
+    use strict arg route, options
+    settings = options~settings
+    self~init:super(route)
   end
   else do
     use strict arg port, options, address = "", backlog = 0
     settings = serverSettings(options, "TLSServerSocket~new")
     self~init:super(port, address, backlog)
+    listening = .true
   end
   version = options~version
   r = self~nTLS(settings)
@@ -5502,6 +6036,10 @@ halted:
     self~close
     raise syntax 48.4 additional (failureItems(r[2], r[3], r[4], r[5], r[6]))
   end
+  return
+halted:
+  if listening == .true then self~close             -- else its port would be taken until the object goes
+  raise propagate
 
 /** accept: as TCPServerSocket's, a TLSSocket. Before each, the files of the
     server's TLSOptions are looked at (see TLSOptions), and a client is
@@ -5509,45 +6047,83 @@ halted:
     staples (TLSOptions~certificate's "fetch") are fetched again when they
     are due, and used from then on. */
 ::method accept unguarded
+  signal on halt name halted
   use strict arg
   self~acceptWaiting
   forward class (super)
+halted:
+  raise propagate
 
 -- Each slice accept waits: a response to staple that is due fetched (in an
 -- activity that ends with it: TLSOptions~stapleTick), and the context made
 -- again once it has been (renew).
 ::method acceptWaiting package unguarded
   expose options
+  signal on halt name halted
   options~stapleTick
   self~renew
+  return
+halted:
+  raise propagate
 
 -- The server's context made again when its TLSOptions' files have changed,
 -- or a response to staple has been fetched.
 ::method renew private
   expose options version
+  signal on halt name halted
   v = options~version
   if v == version then return
   r = self~nTLS(options~settings)
   if r[1] == "OK" then version = v
+  return
+halted:
+  raise propagate
 
 ::method accepted private
   expose options
+  signal on halt name halted
   use arg pointer
   s = .TLSSocket~new(pointer)
   s~fetchLimit = options~onlineRevocationTimeout   -- see TCPSocket~fetchRound
   return s
+halted:
+  raise propagate
+
+::method connectionThrough private
+  signal on halt name halted
+  use arg route
+  return .TLSSocket~new(route, .nil)
+halted:
+  raise propagate
+
+-- Behind a proxy: the handshake with who came is made on the first read or
+-- write, as accepted's.
+::method serveThrough private unguarded
+  expose options
+  signal on halt name halted
+  use arg s
+  r = self~nServeTLS(s)
+  if r[1] \== "OK" then
+    raise syntax 48.4 additional (failureItems(r[2], r[3], r[4], r[5], r[6]))
+  s~fetchLimit = options~onlineRevocationTimeout   -- see TCPSocket~fetchRound
+  return .true
+halted:
+  raise propagate
 
 /** adopt(handle, options) (class method): a TLSServerSocket of a TCP
     socket that listens, that the program got from elsewhere (see
     TCPServerSocket~adopt); options, a TLSOptions with the server's
     certificate, as for new. */
 ::method adopt class
+  signal on halt name halted
   use strict arg handle, options
   call serverSettings options, "TLSServerSocket~adopt"
   handle = checkHandle(handle)
   r = self~nAdoptHandle(handle, "TCPSERVER")
   call adoptFailed r, handle, "a TCP socket that listens"
   return self~new(r[2], options)
+halted:
+  raise propagate
 
 ::method string unguarded
   use strict arg
@@ -5757,6 +6333,9 @@ halted:
 
 ::class UnixServerSocket public subclass TCPServerSocket
 
+::method viaProxy class
+  raise syntax 88.938 array("viaProxy", "a UnixServerSocket", "a TCPServerSocket")
+
 ::method nUnixListen private external "LIBRARY oosockets unix_listen"
 ::method optionWho  private unguarded
   return "UnixServerSocket"
@@ -5858,6 +6437,7 @@ halted:
 ::class UDPSocket public inherit OptionsByName ReadGate
 
 ::method nOpen      private external "LIBRARY oosockets udp_open"
+::method nAdoptRelay private external "LIBRARY oosockets udp_adopt_relay"
 ::method nConnect   private external "LIBRARY oosockets udp_connect"
 ::method nDisconnect private external "LIBRARY oosockets udp_disconnect"
 ::method nSend      private unguarded external "LIBRARY oosockets udp_send"
@@ -5877,6 +6457,42 @@ halted:
 ::method nDetach    private unguarded external "LIBRARY oosockets sock_detach"
 ::method nAdoptHandle class private external "LIBRARY oosockets sock_adopt_handle"
 
+/** viaProxy(proxy [, connectTimeout]) (class method): a UDPSocket whose
+    datagrams go through a SOCKS5 proxy (its UDP ASSOCIATE), and come back
+    through it: a URL as TCPSocket~viaProxy's, "socks5://" (the names given to
+    send and connect are looked up here) or "socks5h://" (the proxy looks them
+    up). send, receive, connect and select are as ever, and a Datagram has the
+    address of who sent it, not the proxy's. It lasts as long as its connection
+    to the proxy: once the proxy ends it, send and receive are a SYNTAX
+    condition, 48.3. A datagram that the proxy cannot deliver is lost, and
+    nobody says so; some proxies cut the long ones. connectTimeout is for the
+    connection to the proxy, and what is asked of it. proxy .nil: a UDPSocket
+    of this machine. Or an Array of them (Network~proxiesFor's): those that are
+    no SOCKS5 proxies are passed over, and the next one is tried when one
+    cannot be reached, or passes no datagrams on. */
+::method viaProxy class unguarded
+  signal on halt name halted
+  use strict arg proxy, connectTimeout = .nil
+  timeout = checkTimeout(connectTimeout, "viaProxy", "connectTimeout")
+  started = .DateTime~new
+  use = proxiesWith(proxy, "UDP", 48.3)
+  last = use~items
+  do i = 1 to last
+    left = timeout
+    if timeout \== .nil then left = max(0.001, timeout - (.DateTime~new - started)~totalSeconds)
+    p = use[i]
+    if p == .nil then return self~new
+    do
+      return self~new(.ProxyRoute~new(p, .nil, 0, left, 48.3, .nil, "UDP"))
+    catch c = syntax
+      goOn = i < last & anotherProxyMay(p, c)
+      if timeout \== .nil, timeout - (.DateTime~new - started)~totalSeconds <= 0 then goOn = .false
+      if \goOn then raise syntax (c~code) additional (c~additional)
+    end
+  end
+halted:
+  raise propagate
+
 /** new([port [, address]]): a UDP socket on port (without it, or 0, one
     the system chooses: see localPort). Without an address, on every
     address, IPv6 and IPv4. With a name, on every address of the name
@@ -5885,8 +6501,20 @@ halted:
     answer to a datagram leaves from the address the datagram came to (on
     every address, the system says which that was: P26). */
 ::method init
-  expose port closed peer receiveTimeout sendTimeout
+  expose port closed peer receiveTimeout sendTimeout through
   signal on halt name halted
+  if arg(1, "E"), arg(1)~isA(.ProxyRoute) then do   -- from viaProxy
+    use strict arg route
+    closed = .false; peer = .nil; receiveTimeout = .nil; sendTimeout = .nil
+    control = .TCPSocket~new(route)
+    where = relayAt(control, route)          -- where the proxy takes the datagrams
+    r = self~nAdoptRelay(control~nRelay(where, control~boundPort, route~proxy~scheme == "socks5", "", ""))
+    if r[1] \== "OK" then
+      raise syntax 48.3 additional (failureItems(r[2] "(datagrams through" hostAndPort(route~proxy~host, route~proxy~port)")", r[3], r[4], r[5], r[6]))
+    through = route
+    port = self~localPort
+    return
+  end
   if arg(1, "E"), arg(1)~isA(.Pointer) then do  -- adopt (P13)
     use strict arg pointer
     self~nAdopt(pointer)
@@ -5926,7 +6554,7 @@ halted:
 /** send(data, host, port): data as one datagram to host (a name or an
     address) and port. On a connected socket, send(data). */
 ::method send unguarded
-  expose peer sendTimeout
+  expose peer sendTimeout through
   signal on halt name halted
   if peer == .nil then do
     use strict arg data, host, port
@@ -5934,6 +6562,7 @@ halted:
     if host == "" then
       raise syntax 88.908 array("host")
     port = checkPort(port, "UDPSocket~send")
+    if var("through") then host = relayHost(host)
   end
   else do
     if arg() > 1 then
@@ -6025,13 +6654,14 @@ halted:
     datagrams are received. A datagram to a port where nobody listens can
     then make the next receive (or send) fail with "connection refused". */
 ::method connect
-  expose peer late
+  expose peer late through
   signal on halt name halted
   use strict arg host, port
   host = host~string
   if host == "" then
     raise syntax 88.908 array("host")
   port = checkPort(port, "UDPSocket~connect")
+  if var("through") then host = relayHost(host)
   self~checkOpen
   late = .nil                                  -- of the peer before
   r = self~nConnect(host, port, .Network~lookupLeft)
@@ -6068,10 +6698,15 @@ halted:
 
 ::method close unguarded
   expose closed
+  signal on halt name halted
   use strict arg
   closed = .true                -- first: a receive it wakes must see it
   self~nClose
   return "READY:"
+halted:                         -- closed all the same (nClose twice is harmless)
+  closed = .true
+  self~nClose
+  raise propagate
 
 /* ---- native handles (P13) ------------------------------------------------ */
 
@@ -6109,12 +6744,14 @@ halted:
     is closed, the socket is not. Of one on several sockets (see handles), a
     SYNTAX condition, 48.3. */
 ::method detach unguarded
-  expose closed port
+  expose closed port through
   use strict arg
   signal on halt name halted
   self~enterRead(.context)                             -- not under a receive
   do
     self~checkOpen
+    if var("through") then
+      raise syntax 48.3 additional (failureItems("cannot detach: the datagrams go through a proxy (port" port")", "EINVAL", 0, "", "PROXY"))
     r = self~nDetach
     if r[1] \== "OK" then
       raise syntax 48.3 additional (failureItems("cannot detach:" r[2] "(port" port")", r[3], r[4], r[5], r[6]))
@@ -6220,7 +6857,9 @@ halted:
   if r[1] == "OK" then return r[2]
   return .array~new
 
-/** The connected peer's address and port ("" and 0 if not connected). */
+/** The connected peer's address and port ("" and 0 if not connected). Through
+    a proxy that looks the names up, a name's address is "" until an answer has
+    brought it. */
 ::method remoteAddress unguarded
   use strict arg
   r = self~nAddress("R")
@@ -6354,6 +6993,9 @@ halted:
 
 ::class UnixDatagramSocket public subclass UDPSocket
 
+::method viaProxy class
+  raise syntax 88.938 array("viaProxy", "a UnixDatagramSocket", "a UDPSocket")
+
 ::method nUnixOpen       private external "LIBRARY oosockets unix_dgram_open"
 ::method nUnixSend       private unguarded external "LIBRARY oosockets unix_dgram_send"
 ::method nUnixConnect    private external "LIBRARY oosockets unix_dgram_connect"
@@ -6464,9 +7106,21 @@ halted:
   limit = -1
   if sendTimeout \== .nil then limit = sendTimeout
   r = self~nUnixSend(data, unixName(to), unixAbstract(to), limit)
-  loop while r[1] == "AGAIN"                 -- see "HALT" in oosockets.cpp
+  since = .nil
+  loop while r[1] == "AGAIN" | r[1] == "NOMEMORY"   -- see "HALT" in oosockets.cpp
+    -- Linux has no memory in one piece for it now: until sendTimeout, but never
+    -- for ever, since on some machines there is never so much (Rony, 25/12/2026)
+    if r[1] == "AGAIN" then since = .nil
+    else if since == .nil then since = .DateTime~new
+    else if limit < 0, (.DateTime~new - since)~totalSeconds >= 5 then do
+      r = .array~of("NOMEMORY", 0)
+      leave
+    end
+    if r[1] == "NOMEMORY", r[2] == 0 then leave
     r = self~nUnixSend(data, unixName(to), unixAbstract(to), r[2])
   end
+  if r[1] == "NOMEMORY" then
+    r = .array~of("ERROR", "the system has no memory now for a datagram of" data~length "bytes", "ENOBUFS", 0, "", "SOCKET")
   if r[1] == "OK" then return
   if r[1] == "TIMEOUT" then r[3] = data~length   -- for the text (raiseError)
   self~raiseError(r, to)
@@ -6515,16 +7169,22 @@ halted:
 
 ::method close unguarded
   expose closed
+  signal on halt name halted
   use strict arg
   closed = .true
   forward class (super)
+halted:
+  raise propagate
 
 ::method detach unguarded
   expose closed
+  signal on halt name halted
   use strict arg
   h = self~detach:super
   closed = .true
   return h
+halted:
+  raise propagate
 
 -- Broadcast is an IP socket's: .nil, as in options; 88.938 to set it.
 ::attribute broadcast get unguarded
@@ -6642,6 +7302,9 @@ halted:
    11. See "RawSocket" in oosockets.cpp, and capture.h.                    */
 
 ::class RawSocket public subclass UDPSocket
+
+::method viaProxy class
+  raise syntax 88.938 array("viaProxy", "a RawSocket", "a UDPSocket")
 
 ::method nRawOpen       private external "LIBRARY oosockets raw_open"
 ::method nRawAdoptHandle class private external "LIBRARY oosockets raw_adopt_handle"
@@ -6788,16 +7451,22 @@ halted:
 
 ::method close unguarded
   expose closed
+  signal on halt name halted
   use strict arg
   closed = .true
   forward class (super)
+halted:
+  raise propagate
 
 ::method detach unguarded
   expose closed
+  signal on halt name halted
   use strict arg
   h = self~detach:super
   closed = .true
   return h
+halted:
+  raise propagate
 
 /** adopt(handle, protocol) (class method): a RawSocket of a raw socket that
     the program got from elsewhere (see UDPSocket~adopt), and its protocol,
@@ -6910,6 +7579,9 @@ halted:
      "Socket error: not a multicast address (10.0.0.1, port 5000)".   */
 
 ::class MulticastSocket public subclass UDPSocket
+
+::method viaProxy class
+  raise syntax 88.938 array("viaProxy", "a MulticastSocket", "a UDPSocket")
 
 ::method nGroup  private unguarded external "LIBRARY oosockets mcast_group"
 ::method nGroupOption private unguarded external "LIBRARY oosockets mcast_option"
@@ -7057,6 +7729,40 @@ halted:
 ::method optionWho   private unguarded
   return "DTLSSocket"
 
+/** viaProxy(proxy, host, port [, options [, connectTimeout]]) (class method): a
+    DTLSSocket to host and port through a SOCKS5 proxy, as UDPSocket's viaProxy;
+    the handshake is made at once, with the host, whose name the certificate
+    must have, as new makes it. connectTimeout is for it all. An error is 48.4.
+    proxy .nil: new. */
+::method viaProxy class unguarded
+  signal on halt name halted
+  use strict arg proxy, host, port, options = .nil, connectTimeout = .nil
+  host = host~string
+  call checkHostString host
+  port = checkPort(port, "DTLSSocket~viaProxy")
+  if options \== .nil, \options~isA(.TLSOptions) then
+    raise syntax 88.914 array("options", "TLSOptions")
+  timeout = checkTimeout(connectTimeout, "viaProxy", "connectTimeout")
+  started = .DateTime~new
+  use = proxiesWith(proxy, "UDP", 48.4)
+  last = use~items
+  if use[1] \== .nil | last > 1 then x = relayHost(host)   -- a proxy knows no more than these
+  do i = 1 to last
+    left = timeout
+    if timeout \== .nil then left = max(0.001, timeout - (.DateTime~new - started)~totalSeconds)
+    p = use[i]
+    do
+      if p == .nil then return self~new(host, port, options, left)
+      return self~new(.ProxyRoute~new(p, host, port, left, 48.4, .nil, "UDP"), options)
+    catch c = syntax
+      goOn = i < last & anotherProxyMay(p, c)
+      if timeout \== .nil, timeout - (.DateTime~new - started)~totalSeconds <= 0 then goOn = .false
+      if \goOn then raise syntax (c~code) additional (c~additional)
+    end
+  end
+halted:
+  raise propagate
+
 ::method init
   expose host port closed receiveTimeout sendTimeout accepted peerDers peerChain
   signal on halt name halted
@@ -7069,8 +7775,14 @@ halted:
     host = self~remoteAddress; port = self~remotePort
     return
   end
-  handle = ""
-  if arg(1, "E"), arg(1)~isA(.DTLSAdopted) then do  -- adopt (P13)
+  handle = ""; route = .nil
+  if arg(1, "E"), arg(1)~isA(.ProxyRoute) then do   -- from viaProxy
+    use strict arg route, options
+    host = route~host; port = route~port
+    connectTimeout = route~timeLeft
+    if connectTimeout \== .nil then connectTimeout = max(0, connectTimeout)
+  end
+  else if arg(1, "E"), arg(1)~isA(.DTLSAdopted) then do  -- adopt (P13)
     use strict arg adopted, host, options, connectTimeout
     handle = adopted~handle
     if host == .nil then host = ""           -- the peer's address (the native's)
@@ -7094,20 +7806,34 @@ halted:
   if options == .nil then options = .TLSOptions~new
   where = "(" || host || ", port" port")"
   if handle \== "" then where = "(handle" handle || ")"
+  if route \== .nil then where = where~left(where~length - 1)", through" hostAndPort(route~proxy~host, route~proxy~port)")"
   call clientStaples options, where
   settings = options~settings
   -- The host's lookup, within the timeout, or, without one, within
   -- Network~lookupTimeout: see "Lookups" in oosockets.cpp
-  if timeout >= 0 then do
-    r = self~nConnect(host, port, settings, timeout, -1, handle, localAddress, localPort)
+  if route \== .nil then do                   -- looked up by now, or the proxy's to look up
+    do
+      control = .TCPSocket~new(route)
+      at = relayAt(control, route)
+    catch c = syntax
+      closed = .true
+      if c~code~left(3) \== "48." then raise syntax (c~code) additional (c~additional)
+      raise syntax 48.4 additional (c~additional)
+    end
+    if timeout >= 0 then timeout = max(0, route~timeLeft)
+    r = self~nConnect(host, port, settings, timeout, -1, "", "", 0, -
+                      control~nRelay(at, control~boundPort, .false, route~address, port))
+  end
+  else if timeout >= 0 then do
+    r = self~nConnect(host, port, settings, timeout, -1, handle, localAddress, localPort, .nil)
     loop while r[1] == "LOOKUP"
-      r = self~nConnect(host, port, settings, r[2], -1, handle, localAddress, localPort)
+      r = self~nConnect(host, port, settings, r[2], -1, handle, localAddress, localPort, .nil)
     end
   end
   else do
-    r = self~nConnect(host, port, settings, -1, .Network~lookupLeft, handle, localAddress, localPort)
+    r = self~nConnect(host, port, settings, -1, .Network~lookupLeft, handle, localAddress, localPort, .nil)
     loop while r[1] == "LOOKUP"
-      r = self~nConnect(host, port, settings, -1, r[2], handle, localAddress, localPort)
+      r = self~nConnect(host, port, settings, -1, r[2], handle, localAddress, localPort, .nil)
     end
   end
   if r[1] == "WRONG" then do
@@ -7262,11 +7988,16 @@ halted:
 /** close: tells the peer (close_notify) and closes. */
 ::method close unguarded
   expose closed
+  signal on halt name halted
   use strict arg
   self~keepPeer                 -- peerCertificate still answers once closed
   closed = .true
   self~nClose
   return "READY:"
+halted:                         -- closed all the same (nClose twice is harmless)
+  closed = .true
+  self~nClose
+  raise propagate
 
 /** Seconds receive may wait; .nil, the default: as long as it takes. */
 ::attribute receiveTimeout get unguarded
@@ -7710,8 +8441,11 @@ halted:
     handle that is no socket is a SYNTAX condition, 48.4; a socket of
     another kind, 88.917. */
 ::method adopt class
+  signal on halt name halted
   use strict arg handle, options
   return self~new(.DTLSAdopted~new(checkHandle(handle)), options)
+halted:
+  raise propagate
 
 /** handle: the system's socket the server receives on, a whole number;
     .nil once closed. On a name with several addresses, or on every address
@@ -7776,19 +8510,28 @@ halted:
 -- clients from then on.
 ::method renew private
   expose options version closed
+  signal on halt name halted
   if closed then return
   v = options~version
   if v == version then return
   r = self~nRenew(options~settings)
   if r[1] == "OK" then version = v
+  return
+halted:
+  raise propagate
 
 /** close: stops the server; the connections it accepted end with it. */
 ::method close unguarded
   expose closed
+  signal on halt name halted
   use strict arg
   closed = .true
   self~nClose
   return "READY:"
+halted:                         -- closed all the same (nClose twice is harmless)
+  closed = .true
+  self~nClose
+  raise propagate
 
 /** readable([timeout]): .true when a client is waiting to be accepted,
     waiting for one up to timeout seconds (.nil, the default: as long as
@@ -7942,8 +8685,9 @@ halted:
 -- The class's own state: the limit of the lookups without a timeout of
 -- their own, and the name servers lookup asks, .nil the system's.
 ::method activate class
-  expose limit servers proxyDiscovery proxyBasic proxyLogon proxyService
+  expose limit servers proxyDiscovery proxyBasic proxyLogon proxyService proxyProtection
   limit = .nil; servers = .nil; proxyDiscovery = .true; proxyBasic = .true; proxyLogon = "KERBEROS"; proxyService = .nil
+  proxyProtection = "NONE"
 
 /** lookupTimeout (P21): the seconds a lookup of a name may take when it has
     no timeout of its own; .nil, the default: as long as the system's
@@ -8074,12 +8818,16 @@ halted:
     system's resolver. */
 ::attribute nameServers get class unguarded
   expose servers
+  signal on halt name halted
   use strict arg
   if servers \== .nil then return servers~copy
   return self~dnsSetup("the name servers")[1]
+halted:
+  raise propagate
 
 ::attribute nameServers set class unguarded
   expose servers
+  signal on halt name halted
   use strict arg value
   if value == .nil then do
     servers = .nil
@@ -8107,6 +8855,9 @@ halted:
     else list~append(address (port + 0))
   end
   servers = list
+  return
+halted:
+  raise propagate
 
 /** nameServerTimeout: the seconds lookup waits for a name server's answer,
     each time it asks one: those set here (a number above 0) or, when none
@@ -8116,14 +8867,21 @@ halted:
     nameServerAttempts); a lookup's timeout, or lookupTimeout, still limits
     the whole lookup. */
 ::attribute nameServerTimeout get class unguarded
+  signal on halt name halted
   use strict arg
   return self~dnsSetup("the name servers")[2]
+halted:
+  raise propagate
 
 ::attribute nameServerTimeout set class unguarded
   expose serverTimeout
+  signal on halt name halted
   use strict arg value
   if value \== .nil then value = checkTimeAbove0(value, "nameServerTimeout")
   serverTimeout = value
+  return
+halted:
+  raise propagate
 
 /** nameServerAttempts: the rounds lookup makes of its name servers, each
     asked once a round, before it gives up: those set here (a whole number,
@@ -8131,11 +8889,15 @@ halted:
     attempts option, 1 to 5; 2 without it). Set to .nil, the system's
     again. */
 ::attribute nameServerAttempts get class unguarded
+  signal on halt name halted
   use strict arg
   return self~dnsSetup("the name servers")[3]
+halted:
+  raise propagate
 
 ::attribute nameServerAttempts set class unguarded
   expose serverAttempts
+  signal on halt name halted
   use strict arg value
   if value \== .nil then do
     if \value~isA(.String) | \value~dataType("W") then
@@ -8145,6 +8907,9 @@ halted:
     value = value + 0
   end
   serverAttempts = value
+  return
+halted:
+  raise propagate
 
 -- Where lookup asks, and how: .array~of(servers, seconds for each try,
 -- rounds, the question's id). The servers: nameServers', if set; else
@@ -8152,6 +8917,7 @@ halted:
 -- tests set nameServers: no switch of the environment, Rony's F1.)
 ::method dnsSetup class private unguarded
   expose servers serverTimeout serverAttempts
+  signal on halt name halted
   use arg name
   r = self~nDnsSetup
   if r[1] \== "OK" then self~raiseLookup(r, name)
@@ -8167,6 +8933,8 @@ halted:
   if var("serverTimeout"), serverTimeout \== .nil then per = serverTimeout
   if var("serverAttempts"), serverAttempts \== .nil then rounds = serverAttempts
   return .array~of(found, per, rounds, id)
+halted:
+  raise propagate
 
 /** lookup(name, type [, timeout]) (P21): the DNS records of name of a type,
     "A", "AAAA", "CNAME", "MX", "NS", "PTR", "SRV" or "TXT", as an Array of
@@ -8342,6 +9110,21 @@ halted:
       raise syntax 88.917 array("proxyService", "must be .nil or a service's name, of letters, digits, -, _ and .; found" urlVisible(value))
   end
   proxyService = value
+
+/** proxyProtection (class attribute): what viaProxy asks of the way to a
+    proxy: "NONE" (the default), nothing; "SIGNED", that nobody on it can
+    change what goes: SOCKS5 with Kerberos, or https://; "ENCIPHERED", that
+    nobody can read it either: SOCKS5 with Kerberos enciphered, or https://.
+    A proxy that gives less is not used, and nothing of the program's is sent
+    to it. A direct connection (.nil) has no such way. (Rony, 26/12/2026.) */
+::attribute proxyProtection get class unguarded
+::attribute proxyProtection set class unguarded
+  expose proxyProtection
+  use strict arg value
+  v = value~string~upper
+  if wordPos(v, "NONE SIGNED ENCIPHERED") == 0 | v~words \== 1 then
+    raise syntax 88.916 array("proxyProtection", '"NONE", "SIGNED", "ENCIPHERED"', value)
+  proxyProtection = v
 
 /** proxyDiscovery (class attribute): .true (the default), proxyFor lets the
     system ask the network which proxy to use, where the system's settings say
@@ -8550,6 +9333,7 @@ halted:
   if reading then
     do o over list
       if o~isA(.TCPSocket) then if \o~readBusy then o~fillNow(.true)
+      if o~isA(.TCPServerSocket) then o~hearNow
     end
   loop
     -- Those ready by what oosockets.cls itself knows, and then the
@@ -8561,15 +9345,18 @@ halted:
     end
     wait = left
     if some then wait = 0
-    asked = list; askedKinds = kinds; at = .nil
-    if reading then do
-      -- not asked of the system: it would say "ready" for what is the
-      -- other read's (accept's, receive's), time and again
-      asked = .array~new; askedKinds = ""; at = .array~new
-      do i = 1 to list~items
-        if list[i]~readBusy then iterate
-        asked~append(list[i]); askedKinds ||= kinds~subchar(i); at~append(i)
+    -- (nor a server socket behind a proxy, but for reading: it is its
+    -- connection to the proxy that is asked about)
+    asked = .array~new; askedKinds = ""; at = .array~new
+    do i = 1 to list~items
+      o = list[i]
+      if reading, o~readBusy then iterate
+      if o~isA(.TCPServerSocket) then do
+        w = o~waitedOn
+        if w \== o, w == .nil | \reading then iterate
+        o = w
       end
+      asked~append(o); askedKinds ||= kinds~subchar(i); at~append(i)
     end
     r = self~nPoll(asked, askedKinds, nativeMode, wait)
     flagged = .array~new(list~items)
@@ -8582,11 +9369,11 @@ halted:
         -- its buffer says whether that made it ready (a part of a line,
         -- or of a TLS record, does not); the others are ready.
         do i over r[2]
-          o = asked[i]
+          o = list[at[i]]
           if reading, o~isA(.TCPSocket) then do
             if \o~readBusy then o~fillNow(.false)
           end
-          else if at == .nil then flagged[i] = .true
+          else if o~isA(.TCPServerSocket), o~waitedOn \== o then o~hearNow
           else flagged[at[i]] = .true
         end
       end
@@ -8804,11 +9591,13 @@ halted:
 ::attribute port get
 ::attribute address get                      -- the host as the proxy gets it
 ::attribute options get                      -- the TLSOptions for an https:// proxy, or .nil
+::attribute protection get                   -- Network~proxyProtection, as it was when this began
+::attribute command get                      -- "CONNECT"; "BIND": then host is the only one that may connect, "" anyone; or "UDP", host a DTLSSocket's
 
 ::method init
-  expose proxy password host port address timeout started options
+  expose proxy password host port address timeout started options command protection
   signal on halt name halted
-  use arg proxy, host, port, timeout, code = 48.3, options = .nil
+  use arg proxy, host, port, timeout, code = 48.3, options = .nil, command = "CONNECT"
   started = .DateTime~new
   text = proxy~string
   r = urlParts(text)
@@ -8817,6 +9606,11 @@ halted:
   proxy = .URL~new(text)
   if wordPos(proxy~scheme, "http https socks4 socks4a socks5 socks5h") == 0 then
     raise syntax 88.917 array("proxy", "must be the URL of an HTTP, HTTPS, SOCKS4, SOCKS4a, SOCKS5 or SOCKS5h proxy; found" urlShown(text))
+  bind = command == "BIND"
+  if bind, proxy~scheme~left(5) \== "socks" then
+    raise syntax 88.917 array("proxy", "must be the URL of a SOCKS proxy, since no other can listen for a server socket; found" urlShown(text))
+  if command == "UDP", proxy~scheme~left(6) \== "socks5" then
+    raise syntax 88.917 array("proxy", "must be the URL of a SOCKS5 proxy, since no other passes datagrams on; found" urlShown(text))
   password = proxy~password
   if password == .nil then password = ""
   if proxy~user \== .nil then do
@@ -8833,23 +9627,37 @@ halted:
     else if proxy~user == "" | proxy~user~length > 255 | password == "" | password~length > 255 then
       raise syntax 88.917 array("proxy", "must have a user and a password of 1 to 255 bytes, or none; found" urlShown(text))
   end
+  protection = .Network~proxyProtection
+  who = "host"
+  if bind then who = "peer"
+  if command \== "CONNECT", host == .nil then do   -- anyone may connect; or a UDPSocket's
+    host = ""; port = 0
+    timeout = checkTimeout(timeout, "viaProxy", "connectTimeout")
+    address = "0.0.0.0"
+    self~protects(code)
+    return
+  end
   if host~isA(.Collection) then
     raise syntax 88.938 array("A collection of addresses", "a proxy", "one host")
-  if host~string == "" then raise syntax 88.908 array("host")
+  if host~string == "" then raise syntax 88.908 array(who)
   -- it is written into the request
   r = urlHost(host~string)
   if r[1] \== "OK" then
-    raise syntax 88.917 array("host", "must be a host name or an address: it" r[2]"; found" urlVisible(host~string))
+    raise syntax 88.917 array(who, "must be a host name or an address: it" r[2]"; found" urlVisible(host~string))
   host = r[2]
-  if host~length > 255 then raise syntax 88.917 array("host", "must be a name of at most 255 bytes; found" host)
-  text = port~string
-  r = urlPort(text)
-  if r[1] \== "OK" | text == "" then raise syntax 88.917 array("port", "must be a whole number from 1 to 65535; found" urlVisible(text))
-  port = r[2]
+  if host~length > 255 then raise syntax 88.917 array(who, "must be a name of at most 255 bytes; found" host)
+  if bind then port = 0                      -- from any port
+  else do
+    text = port~string
+    r = urlPort(text)
+    if r[1] \== "OK" | text == "" then raise syntax 88.917 array("port", "must be a whole number from 1 to 65535; found" urlVisible(text))
+    port = r[2]
+  end
   timeout = checkTimeout(timeout, "viaProxy", "connectTimeout")
   address = host
   if proxy~scheme~left(6) == "socks4", ipv6Bytes(host) \== .nil then
-    raise syntax 88.917 array("host", "must be an IPv4 address or a name, since a SOCKS4 proxy knows no other; found" host)
+    raise syntax 88.917 array(who, "must be an IPv4 address or a name, since a SOCKS4 proxy knows no other; found" host)
+  self~protects(code)                        -- before a name is looked up
   if proxy~scheme == "socks4", ipv4Bytes(host) == .nil then do
     -- the name is looked up here, and only IPv4 can be sent
     do
@@ -8863,7 +9671,7 @@ halted:
     end
     if address == .nil then
       raise syntax (code) additional (failureItems("the host has no IPv4 address, and a SOCKS4 proxy knows no other (" || -
-        host || ", port" port", through" hostAndPort(proxy~host, proxy~port)")", "EAFNOSUPPORT", 0, "", "PROXY"))
+        proxyWhere(host, port)", through" hostAndPort(proxy~host, proxy~port)")", "EAFNOSUPPORT", 0, "", "PROXY"))
   end
   if proxy~scheme == "socks5", ipv4Bytes(host) == .nil, ipv6Bytes(host) == .nil then do
     -- the name is looked up here; an IPv4 address, if it has one: many
@@ -8883,11 +9691,262 @@ halted:
 halted:
   raise propagate
 
+-- Raises code if it is known already, without connecting, that the proxy does
+-- not give the protection asked for (Network~proxyProtection).
+::method protects private
+  expose proxy protection
+  signal on halt name halted
+  use arg code
+  if protection == "NONE" then return
+  select
+    when proxy~scheme == "http" | proxy~scheme~left(6) == "socks4" then why = proxy~scheme":// has none"
+    when proxy~scheme~left(6) == "socks5", proxy~user == .nil, .Network~proxyLogon == "NONE" then
+      why = 'without a user, and with Network~proxyLogon "NONE", SOCKS5 has none'
+    otherwise return
+  end
+  raise syntax (code) additional (failureItems(tooOpen(protection, why) "(" || hostAndPort(proxy~host, proxy~port)")", "EACCES", 0, "", "PROXY"))
+halted:
+  raise propagate
+
+-- BIND: whether who connected is the one asked for, as far as can be told: the
+-- proxy sees to it, and here only an address that was sent to it is compared.
+::method mayConnect
+  expose host address
+  signal on halt name halted
+  use arg who
+  if host == "" then return .true
+  asked = ipv4Bytes(address)
+  if asked == .nil then asked = ipv6Bytes(address)
+  if asked == .nil then return .true
+  came = ipv4Bytes(who)
+  if came == .nil then came = ipv6Bytes(who)
+  if came == .nil then return .true
+  if came == "00000000"x | came == ("00"x)~copies(16) then return .true
+  return came == asked | came == "00000000000000000000FFFF"x || asked
+halted:
+  raise propagate
+
 -- The seconds left; .nil, no limit.
 ::method timeLeft
   expose timeout started
   if timeout == .nil then return .nil
   return timeout - (.DateTime~new - started)~totalSeconds
+
+-- Why a proxy cannot be used with Network~proxyProtection's protection, and
+-- whether that is what a condition says.
+::routine tooOpen
+  signal on halt name halted
+  use arg protection, why
+  return "the way to the proxy is not protected as asked (Network~proxyProtection" protection"):" why
+halted:
+  raise propagate
+
+::routine notProtected
+  signal on halt name halted
+  use arg c
+  if c~code~left(3) \== "48." then return .false
+  return c~additional[1]~startsWith("the way to the proxy is not protected as asked")
+halted:
+  raise propagate
+
+::routine socksVersion
+  signal on halt name halted
+  use arg route
+  if route~proxy~scheme~left(6) == "socks4" then return 4
+  return 5
+halted:
+  raise propagate
+
+-- viaProxy's proxies that can have the command ("BIND", "UDP"), in order, an
+-- Array: .nil, none, and URLs. Those of an Array that cannot are left out. What
+-- is wrong in any of them is said before connecting to the first.
+::routine proxiesWith
+  signal on halt name halted
+  use arg proxy, command, code
+  if command == "BIND" then do
+    others = "http https"
+    none = "must have a SOCKS proxy, since no other can listen for a server socket"
+  end
+  else do
+    others = "http https socks4 socks4a"
+    none = "must have a SOCKS5 proxy, since no other passes datagrams on"
+  end
+  many = proxy~isA(.Array)
+  if many then list = proxy
+  else list = .array~of(proxy)
+  if many, list~items == 0 then raise syntax 88.917 array("proxy", "must be .nil, a proxy's URL or an Array of them; found an empty Array")
+  use = .array~new; open = .nil
+  do i = 1 to list~last
+    p = list[i]
+    if p == .nil then do
+      use~append(.nil)
+      iterate
+    end
+    if many, urlParts(p~string)[1] == "OK", wordPos(.URL~new(p~string)~scheme, others) > 0 then iterate
+    do
+      x = .ProxyRoute~new(p, .nil, 0, .nil, code, .nil, command)
+    catch c = syntax
+      if many, notProtected(c) then do       -- passed over
+        open = c
+        iterate
+      end
+      if many, c~code == 88.917, c~additional[1] == "proxy" then
+        raise syntax 88.917 array("proxy", "item" i c~additional[2])
+      raise syntax (c~code) additional (c~additional)
+    end
+    use~append(p)
+  end
+  if use~items == 0, open \== .nil then raise syntax (code) additional (open~additional)
+  if use~items == 0 then raise syntax 88.917 array("proxy", none)
+  return use
+halted:
+  raise propagate
+
+-- Whether the next proxy of an Array may do, after p failed with c: this one was
+-- not reached, or does not have the command.
+::routine anotherProxyMay
+  signal on halt name halted
+  use arg p, c
+  if p == .nil then return .false
+  if c~code~left(3) \== "48." then return .false
+  if c~additional[1]~startsWith("no connection to the proxy:") then return .true
+  if notProtected(c) then return .true
+  return c~additional[2] == "EOPNOTSUPP" & c~additional[5] == "PROXY"
+halted:
+  raise propagate
+
+-- The address where a proxy takes the datagrams of an association, as it said
+-- on control: a name is looked up.
+::routine relayAt
+  signal on halt name halted
+  use arg control, route
+  control~keepAlive = .true                  -- nothing goes on it any more, and what is in between may forget it
+  address = control~boundAddress
+  if ipv4Bytes(address) \== .nil then return address
+  if address~pos(":") > 0 then return address
+  left = route~timeLeft
+  if left \== .nil then left = max(0.001, left)
+  return .Network~resolve(address, left)[1]
+halted:
+  raise propagate
+
+-- A host to send to, as a SOCKS5 proxy gets it.
+::routine relayHost
+  signal on halt name halted
+  use arg host
+  r = urlHost(host)
+  if r[1] == "OK", host~pos("%") > 0 then r = .array~of("ERROR", "has a zone, which is this machine's own, and the proxy does not know it")
+  if r[1] == "OK", r[2]~length > 255 then r = .array~of("ERROR", "is longer than 255 bytes")
+  if r[1] \== "OK" then
+    raise syntax 88.917 array("host", "must be a host name or an address: it" r[2]"; found" urlVisible(host))
+  return r[2]
+halted:
+  raise propagate
+
+-- viaProxy's peer (TCPServerSocket).
+::routine checkBindPeer
+  signal on halt name halted
+  use arg peer
+  if peer~isA(.Collection) then
+    raise syntax 88.938 array("A collection of addresses", "viaProxy's peer", "one host")
+  if peer~string == "" then raise syntax 88.908 array("peer")
+  r = urlHost(peer~string)
+  if r[1] \== "OK" then
+    raise syntax 88.917 array("peer", "must be a host name or an address: it" r[2]"; found" urlVisible(peer~string))
+  return
+halted:
+  raise propagate
+
+::routine proxyWhere
+  signal on halt name halted
+  use arg host, port
+  if port == 0 then return host              -- BIND's
+  return host || ", port" port
+halted:
+  raise propagate
+
+-- How many bytes more a SOCKS proxy's answer needs: 0, it is whole, or it is
+-- none of SOCKS (socksReply says so).
+::routine socksReplyNeeds
+  signal on halt name halted
+  use arg reply, version
+  have = reply~length
+  if version == 4 then return max(0, 8 - have)
+  if have == 0 then return 4
+  if reply~left(1) \== "05"x then return 0
+  if have < 4 then return 4 - have
+  if reply~subchar(2) \== "00"x then return 0  -- refused: some send no address
+  select case reply~subchar(4)
+    when "01"x then return 10 - have
+    when "04"x then return 22 - have
+    when "03"x then do
+      if have == 4 then return 1
+      return 7 + reply~subchar(5)~c2d - have
+    end
+    otherwise return 0
+  end
+  return
+halted:
+  raise propagate
+
+-- What a whole answer says: .nil, the address and the port; or why not, the
+-- error's name and the number.
+::routine socksReply
+  signal on halt name halted
+  use arg reply, version, command
+  select case command
+    when "BIND" then could = "the proxy could not listen:"
+    when "UDP" then could = "the proxy could not pass datagrams on:"
+    otherwise could = "the proxy could not connect:"
+  end
+  other = .array~of("the proxy did not answer as a SOCKS" || version "proxy", "EPROTO", 0)
+  code = reply~subchar(2)~c2d
+  if version == 4 then do
+    if reply~left(1) \== "00"x | code < 90 | code > 93 then return other
+    select case code
+      when 90 then return .array~of(.nil, addressText(reply~substr(5, 4)), reply~substr(3, 2)~c2d)
+      when 91 then return .array~of(could "it refused or failed", "SOCKS", code)
+      when 92 then return .array~of(could "it cannot reach this machine's identd", "SOCKS", code)
+      otherwise return .array~of(could "this machine's identd gave another user", "EACCES", code)
+    end
+  end
+  if reply~left(1) \== "05"x then return other
+  if code \= 0 then do
+    texts = .array~of("it failed", "its rules do not allow it", "the network cannot be reached", "the host cannot be reached", -
+      "connection refused", "it took too many hops", "it does not make connections", "it does not take this kind of address")
+    if command == "BIND" then texts[7] = "it does not listen for others"
+    if command == "UDP" then texts[7] = "it has no such command"
+    names = "SOCKS EACCES ENETUNREACH EHOSTUNREACH ECONNREFUSED EHOSTUNREACH EOPNOTSUPP EAFNOSUPPORT"
+    if code > 8 then return .array~of(could "error" code, "SOCKS", code)
+    return .array~of(could texts[code], names~word(code), code)
+  end
+  port = reply~right(2)~c2d
+  select case reply~subchar(4)
+    when "01"x then return .array~of(.nil, addressText(reply~substr(5, 4)), port)
+    when "04"x then return .array~of(.nil, addressText(reply~substr(5, 16)), port)
+    when "03"x then return .array~of(.nil, reply~substr(6, reply~subchar(5)~c2d), port)
+    otherwise return other
+  end
+  return
+halted:
+  raise propagate
+
+-- What nRecv has given (TCPSocket~peerStep): "OK" and the bytes, or the first
+-- answer that ends it ("EOF", "ERROR"...).
+::routine answeredSoFar
+  signal on halt name halted
+  use arg answered
+  bytes = ""
+  do r over answered
+    select case r[1]
+      when "OK" then bytes ||= r[2]
+      when "AGAIN", "TIMEOUT" then nop
+      otherwise return r
+    end
+  end
+  return .array~of("OK", bytes)
+halted:
+  raise propagate
 
 -- viaProxy's proxyOptions: .nil or a TLSOptions that a client can use.
 ::routine checkProxyOptions
@@ -10429,6 +11488,7 @@ halted:
 -- without any name server, this machine (127.0.0.1 and ::1), as the C
 -- library does.
 ::routine resolvConf
+  signal on halt name halted
   servers = .array~new; per = 5; rounds = 2
   f = .stream~new("/etc/resolv.conf")
   if f~open("READ SHARED") == "READY:" then do
@@ -10450,6 +11510,8 @@ halted:
   end
   if servers~items == 0 then servers = .array~of("127.0.0.1", "::1")
   return .array~of(servers, per, rounds)
+halted:
+  raise propagate
 
 
 /*============================================================================*/
@@ -10511,6 +11573,7 @@ halted:
 -- A list's issuing distribution point (RFC 5280, 5.2.5), as
 -- RevocationList's scope.
 ::routine listScope
+  signal on halt name halted
   use arg der, v
   d = .directory~new
   d~names = .array~new
@@ -10539,11 +11602,14 @@ halted:
     end
   end
   return d
+halted:
+  raise propagate
 
 -- A GeneralName as text: a URI, DNS name or mail address as it is, a
 -- directory name as a distinguished name, an address as text; else "#" and
 -- its DER in hexadecimal.
 ::routine generalNameText
+  signal on halt name halted
   use arg der, n
   select case n~tag
     when "86", "82", "81" then return n~value(der)
@@ -10558,9 +11624,12 @@ halted:
     otherwise nop
   end
   return "#" || der~substr(n~at, n~next - n~at)~c2x
+halted:
+  raise propagate
 
 -- ReasonFlags (a BIT STRING's value) as an Array of the reasons' names.
 ::routine reasonNames
+  signal on halt name halted
   use arg v
   names = .array~of("unused", "keyCompromise", "cACompromise", "affiliationChanged", "superseded", -
                     "cessationOfOperation", "certificateHold", "privilegeWithdrawn", "aACompromise")
@@ -10570,15 +11639,21 @@ halted:
     if bits~subchar(i) == "1", i > 1 then out~append(names[i])
   end
   return out
+halted:
+  raise propagate
 
 -- A .DateTime in UTC as "2026-12-10 12:00:00 UTC".
 ::routine utcText
+  signal on halt name halted
   use arg d
   return d~toTimeZone(0)~isoDate~left(19)~changeStr("T", " ") "UTC"
+halted:
+  raise propagate
 
 -- The blocks of PEM in data, each an Array of its label ("CERTIFICATE",
 -- "X509 CRL") and its bytes; those that are not base64 are left out.
 ::routine pemBlocks
+  signal on halt name halted
   use arg data
   blocks = .array~new
   p = 1
@@ -10602,9 +11677,12 @@ halted:
     p = e + endMark~length
   end
   return blocks
+halted:
+  raise propagate
 
 -- A file's bytes: an Array of "OK" and them, or "ERROR" and why not.
 ::routine fileBytes
+  signal on halt name halted
   use arg name
   f = .File~new(name)
   if \f~exists then return .array~of("ERROR", "no such file or directory")
@@ -10614,6 +11692,8 @@ halted:
   data = s~charIn(1, f~length)
   s~close
   return .array~of("OK", data)
+halted:
+  raise propagate
 
 -- The revocation lists (and certificates) in e's file, into e: "" if it
 -- can be used, else why not (e unchanged). A list that has expired cannot
@@ -10621,6 +11701,7 @@ halted:
 -- strings) is given, one whose issuer's certificate is there, in trusted
 -- or in the file, and does not verify its signature (Rony, 13/12/2026).
 ::routine listsRead
+  signal on halt name halted
   use arg e, trusted = .nil
   bytes = fileBytes(e~file)
   if bytes[1] \== "OK" then return bytes[2]
@@ -10660,9 +11741,12 @@ halted:
   e~lists = found; e~certificates = certs
   call fileRead e
   return ""
+halted:
+  raise propagate
 
 -- A TLSOptions' file has been read well: its size and time, when (UTC).
 ::routine fileRead
+  signal on halt name halted
   use arg e
   f = .File~new(e~file)
   e~size = f~length
@@ -10672,11 +11756,15 @@ halted:
   e~readAt = utcText(.DateTime~new)
   e~problem = ""
   e~removed = .false
+  return
+halted:
+  raise propagate
 
 -- Whether a TLSOptions' file is to be read again: it has changed, and has
 -- been left alone for a second (now, a fullDate). A removed file is a
 -- problem (the last good one stays); one put back as it was is not.
 ::routine fileChanged
+  signal on halt name halted
   use arg e, now
   numeric digits 20                          -- microseconds since the year 1
   f = .File~new(e~file)
@@ -10699,10 +11787,13 @@ halted:
   end
   if now - m < 1000000 then return .false   -- perhaps still being written
   return .true
+halted:
+  raise propagate
 
 -- A TLSOptions' file changed and could not be used: the last good one
 -- stays; not read again until it changes again.
 ::routine fileRefused
+  signal on halt name halted
   use arg e, why
   f = .File~new(e~file)
   e~size = f~length
@@ -10710,11 +11801,15 @@ halted:
   if m \== .nil then e~modified = m~fullDate
   e~removed = .false
   e~problem = "cannot use" e~file":" why "(still using the one read" e~readAt")"
+  return
+halted:
+  raise propagate
 
 -- A response to staple, in st's file, read into st: "" if it can be used
 -- for its certificate (for: the certificate and its issuer, see
 -- stapleProblem), else why not (st unchanged).
 ::routine stapleRead
+  signal on halt name halted
   use arg st, for, maxAge
   bytes = fileBytes(st~file)
   if bytes[1] \== "OK" then return bytes[2]
@@ -10729,6 +11824,8 @@ halted:
   st~response = r
   call fileRead st
   return ""
+halted:
+  raise propagate
 
 -- Why the response r cannot be stapled for a certificate (for: it and its
 -- issuer, Certificates, either .nil where unknown); "" if it can:
@@ -10736,6 +11833,7 @@ halted:
 -- issuer's key hash too where the issuer is known: Rony's (d),
 -- 13/12/2026), not expired.
 ::routine stapleProblem
+  signal on halt name halted
   use arg r, for, maxAge
   if stapleTestUnchecked() then return ""      -- the tests' (test builds only)
   if r~status \== "successful" then return "its status is" r~status
@@ -10747,6 +11845,8 @@ halted:
   end
   if r~expired(maxAge) then return "it has expired"
   return ""
+halted:
+  raise propagate
 
 -- Why a server of ours cannot staple r for c, though r is for c: OpenSSL
 -- 3.6 and later (ossl_get_ocsp_response) staple only a response whose
@@ -10756,11 +11856,14 @@ halted:
 -- client, as another certificate's response (Rony, 15/12/2026). "" if it
 -- can be stapled.
 ::routine fieldHashProblem
+  signal on halt name halted
   use arg r, c
   if r~statusOf(c) \== .nil then return ""   -- hashed over the field
   if \opensslStaplesByField() then return ""
   return "OpenSSL 3.6 and later staple no response whose name hash is over the issuer's subject when the" -
          "certificate's issuer field is encoded otherwise; use one hashed over the field"
+halted:
+  raise propagate
 
 -- Whether ooSockets' OpenSSL is 3.6 or later (see fieldHashProblem).
 ::routine opensslStaplesByField
@@ -10797,10 +11900,13 @@ halted:
 
 -- A response to staple, as problems names it.
 ::routine stapleName
+  signal on halt name halted
   use arg st
   if st~hasIndex("FETCH") then return st~name
   if st~file \== .nil then return st~file
   return "the OCSP response given"
+halted:
+  raise propagate
 
 -- A result's items after the sixth (a revoked certificate's: subject,
 -- serial, reason, date, place in the chain), added to an additional array.
@@ -10944,6 +12050,7 @@ halted:
   return a
 
 ::routine serverSettings
+  signal on halt name halted
   use arg options, who
   if \options~isA(.TLSOptions) then
     raise syntax 88.914 array("options", "TLSOptions")
@@ -10958,6 +12065,8 @@ halted:
     raise syntax 88.938 array('TLSOptions~clientCertificate "'options~clientCertificate'"', "the system's trusted certificates", "TLSOptions~trust with the clients' certificates or their CA")
   options~fetchStaples                       -- certificate's "fetch": what is due, now
   return options~settings
+halted:
+  raise propagate
 
 ::routine clientStaples
   use arg options, where
@@ -11138,6 +12247,7 @@ halted:
 
 -- The URL that address is, from base (.nil: none); .nil if it is none.
 ::routine httpResolve
+  signal on halt name halted
   use arg base, address
   u = .nil
   do
@@ -11147,6 +12257,8 @@ halted:
     u = .nil
   end
   return u
+halted:
+  raise propagate
 
 -- Whether u has only what RFC 3986 allows in a URI (unreserved and reserved
 -- characters, '%'): no control characters, spaces, non-ASCII.
@@ -11156,6 +12268,7 @@ halted:
 
 -- u as error texts show it: what RFC 3986 does not allow, percent-encoded.
 ::routine uriShown
+  signal on halt name halted
   use arg u
   out = .mutableBuffer~new
   ok = uriAllowed()
@@ -11165,6 +12278,8 @@ halted:
     else out~append("%" || ch~c2x)
   end
   return out~string
+halted:
+  raise propagate
 
 ::routine uriAllowed
   return "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?#[]@!$&'()*+,;=%"
@@ -11350,10 +12465,13 @@ halted:
 -- The seconds left of seconds counted from started (fullDate); .nil if
 -- there is no limit.
 ::routine timeLeft
+  signal on halt name halted
   use arg seconds, started
   if seconds == .nil then return .nil
   numeric digits 20
   return seconds - (.DateTime~new~fullDate - started) / 1000000
+halted:
+  raise propagate
 
 -- A port: a whole number 0..65535, or a service name ("domain").
 ::routine checkPort
