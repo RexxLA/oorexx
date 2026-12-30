@@ -137,6 +137,7 @@ void Activity::live(size_t liveMark)
     memory_mark(waitingObject);
     memory_mark(dispatchMessage);
     memory_mark(haltRequestDescription);
+    memory_mark(haltInUninitsDescription);
     memory_mark(heldMutexes);
     memory_mark(spawnerStackFrameInfo);
 
@@ -172,6 +173,7 @@ void Activity::liveGeneral(MarkReason reason)
     memory_mark_general(waitingObject);
     memory_mark_general(dispatchMessage);
     memory_mark_general(haltRequestDescription);
+    memory_mark_general(haltInUninitsDescription);
     memory_mark_general(heldMutexes);
     memory_mark_general(spawnerStackFrameInfo);
 
@@ -1211,6 +1213,12 @@ void Activity::reportAnException(RexxErrorCodes errcode, wholenumber_t  a1, Rexx
 void Activity::raiseException(RexxErrorCodes errcode, RexxString *description, ArrayClass *additional, RexxObject *result, DirectoryClass *location)
 {
     ProtectedObject keepLocation(location);
+    // an out of memory error needs some memory itself: give back the space
+    // that is kept aside for it, no matter which allocation has failed
+    if (errcode == Error_System_resources)
+    {
+        memoryObject.releaseRecoverySpace();
+    }
     // during error processing, we need to request the string value of message
     // substitution objects.  It is possible that the string process will also
     // cause a syntax error, resulting in a recursion loop.  We snip that off here,
@@ -1230,7 +1238,29 @@ void Activity::raiseException(RexxErrorCodes errcode, RexxString *description, A
     // exception object is built from, but once removed from the stack they
     // are no longer marked, and a garbage collection while the object is
     // being built would reclaim them.
-    conditionobj = createExceptionObject(errcode, description, additional, result);
+    //
+    // If the recovery space is not enough for an out of memory error, the same
+    // error would be raised again, for the same reason, until the stack
+    // overflows, so this is the end.
+    if (errcode == Error_System_resources && raisingResources)
+    {
+        Interpreter::logicError("Unrecoverable out of memory error");
+    }
+    {
+        // creating the object can raise a different error, which leaves
+        // from here with a C++ exception: the flag must be restored then too
+        class RaisingResources
+        {
+         public:
+            RaisingResources(bool &f, bool raising) : flag(f), saved(f) { flag = flag || raising; }
+            ~RaisingResources() { flag = saved; }
+         private:
+            bool &flag;
+            bool saved;
+        } raising(raisingResources, errcode == Error_System_resources);
+
+        conditionobj = createExceptionObject(errcode, description, additional, result);
+    }
     // the error of a RAISE that comes after FINALLY clauses of callers have
     // run: its location is that of the RAISE, taken before the frames
     // that ran it ended (see currentLocation())
@@ -1815,6 +1845,49 @@ void Activity::throwCondition(DirectoryClass *conditionObj)
     }
     // (a CALL ON trap does not catch a thrown condition, see trap(): a
     // Rexx activation that catches it does not return here)
+}
+
+
+/**
+ * A HALT that came while ooRexx's own code ran (a method of DateTime, File,
+ * Set...: Rexx code in the image) is meant for the program that called it.
+ * That code has no trap for it, and the program cannot give it one: without
+ * this, the program would get error 4.1 instead of the HALT.
+ *
+ * @param description
+ *               The description of the HALT.
+ *
+ * @return false, if the program does not trap HALT where it called (the caller
+ *         reports 4.1, as for any code). true, if it is CALL ON HALT: our code
+ *         goes on, and the HALT is taken when it has returned. For SIGNAL ON
+ *         HALT or a CATCH clause this does not return: our code ends.
+ */
+bool Activity::haltCaller(RexxString *description)
+{
+    ActivationBase *caller = getTopStackFrame();
+    while (caller != OREF_NULL && !caller->isStackBase() &&
+           (!isOfClass(Activation, caller) || ((RexxActivation *)caller)->isOwnCode()))
+    {
+        caller = caller->getPreviousStackFrame();
+    }
+    if (caller == OREF_NULL || caller->isStackBase() || !caller->willTrap(GlobalNames::HALT))
+    {
+        return false;
+    }
+    RexxActivation *program = (RexxActivation *)caller;
+    if (program->haltIsCallOn())
+    {
+        haltRequestDescription = description;
+        haltRequestDepth = program->getStackFrameDepth();
+        haltRequest.store(true, std::memory_order_release);
+        return true;
+    }
+    Protected<DirectoryClass> condition = createConditionObject(GlobalNames::HALT, OREF_NULL, description, OREF_NULL, OREF_NULL);
+    conditionobj = condition;
+    condition->put(TheTrueObject, GlobalNames::PROPAGATED);
+    unwindToFrame(program);
+    program->trap(GlobalNames::HALT, condition);
+    return false;
 }
 
 

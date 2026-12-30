@@ -115,6 +115,8 @@
 ::method nHeld private unguarded external "LIBRARY oosockets socket_held"
 ::method nTLSInfo  private unguarded external "LIBRARY oosockets socket_tlsinfo"
 ::method nPeerCertificates private unguarded external "LIBRARY oosockets socket_peer_certificates"
+::method nSessionGood private unguarded external "LIBRARY oosockets socket_session_good"
+::method nResumed private unguarded external "LIBRARY oosockets socket_resumed"
 ::method nStapled private unguarded external "LIBRARY oosockets socket_stapled"
 ::method nAcceptedIssuers private unguarded external "LIBRARY oosockets socket_accepted_issuers"
 ::method nHandles  private unguarded external "LIBRARY oosockets sock_handles"
@@ -399,13 +401,14 @@ halted:
   if options == .nil then options = .TLSOptions~new
   else options = options~copy
   options~protocols = .array~of("http/1.1")
-  r = self~shakeHands(route~proxy~host, options, left)
+  r = self~shakeHands(route~proxy~host, options, left, route~proxy~port)
   no = "no TLS connection to the proxy: "
   select case r[1]
     when "OK" then do
       presented = self~nPeerCertificates
       if \options~pinned(presented) then return .array~of(no"certificate is not one of those pinned", "", 0, "")
       proxyDers = presented[2]               -- for proxyCertificate
+      self~nSessionGood
       return .nil
     end
     when "TIMEOUT" then return .array~of(no"timed out", "ETIMEDOUT", 0, "")
@@ -828,14 +831,17 @@ halted:
 -- does not take enciphered messages, again with messages that are only signed.
 -- Kerberos is SOCKS5's only protection: with Network~proxyProtection nothing
 -- else is offered, and nothing less taken.
+-- BIND for anyone, of a proxy reached over IPv6: "every address" is asked for
+-- as ::, and if the proxy refuses that (Dante does), again as 0.0.0.0, on a new
+-- connection: others would listen on IPv4 only, or say so (Rony, 26/12/2026).
 ::method askSocksProxy private
   signal on halt name halted
   use arg route
   kerberos = route~proxy~user \== .nil | .Network~proxyLogon \== "NONE"
   protection = route~protection
-  encipher = .true; troubles = ""
+  encipher = .true; troubles = ""; anyIPv6 = .true
   loop
-    why = self~askSocks(route, kerberos, encipher, troubles)
+    why = self~askSocks(route, kerberos, encipher, troubles, anyIPv6)
     self~endLogon                            -- what the socket goes through, it has
     if why == .nil then return .nil
     select case why[1]
@@ -847,6 +853,7 @@ halted:
         if protection == "ENCIPHERED" then return .array~of(tooOpen(protection, "the proxy does not encipher"), "EPROTO", 0)
         encipher = .false
       end
+      when .true then anyIPv6 = .false       -- BIND: :: was refused
       otherwise return why
     end
     why = self~proxyAgain(route)
@@ -857,10 +864,11 @@ halted:
   raise propagate
 
 -- One connection's worth of it: as askSocksProxy; or an Array whose first item
--- is .nil (without Kerberos, and why) or .false (without enciphering).
+-- is .nil (without Kerberos, and why), .false (without enciphering) or .true
+-- (0.0.0.0 in place of ::).
 ::method askSocks private
   signal on halt name halted
-  use arg route, kerberos, encipher, troubles
+  use arg route, kerberos, encipher, troubles, anyIPv6
   user = route~proxy~user
   protected = route~protection \== "NONE"
   methods = "00"x
@@ -905,10 +913,20 @@ halted:
     when v6 \== .nil then address = "04"x || v6
     otherwise address = "03"x || route~address~length~d2c || route~address
   end
+  overIPv6 = self~remoteAddress~pos(":") > 0
+  asksIPv6 = .false
   select case route~command
-    when "BIND" then request = "050200"x || address || route~port~d2c(2)
-    -- UDP ASSOCIATE: where our datagrams will come from; behind a NAT we do not know
-    when "UDP" then request = "050300 01 00000000 0000"x
+    when "BIND" then do
+      asksIPv6 = overIPv6 & anyIPv6 & route~host == ""
+      if asksIPv6 then address = "04"x || copies("00"x, 16)
+      request = "050200"x || address || route~port~d2c(2)
+    end
+    -- UDP ASSOCIATE: where our datagrams will come from; behind a NAT we do not
+    -- know. Of the connection's kind: Dante refuses the other
+    when "UDP" then do
+      if overIPv6 then request = "050300 04"x || copies("00"x, 18)
+      else request = "050300 01 00000000 0000"x
+    end
     otherwise request = "050100"x || address || route~port~d2c(2)
   end
   why = self~tellProxy(route, request)
@@ -924,8 +942,10 @@ halted:
   -- the address it connected from is of no use here; the one it listens on, or
   -- takes the datagrams at, is
   r = socksReply(reply, 5, route~command)
+  -- refused, and not because it has no BIND (7)
+  if asksIPv6, r[1] \== .nil, r[3] \== 0, r[3] \== 7 then return .array~of(.true)
   if r[1] \== .nil then return r
-  if route~command \== "CONNECT" then self~listensThere(r[2], r[3])
+  if route~command \== "CONNECT" then self~listensThere(r[2], r[3], route)
   return .nil
 halted:
   raise propagate
@@ -1040,7 +1060,7 @@ halted:
   if r[1] \== "OK" then return r[2]
   r = socksReply(r[2], 4, route~command)
   if r[1] \== .nil then return r
-  if bind then self~listensThere(r[2], r[3])
+  if bind then self~listensThere(r[2], r[3], route)
   return .nil
 halted:
   raise propagate
@@ -1053,9 +1073,14 @@ halted:
 ::method listensThere private
   expose boundAddress boundPort
   signal on halt name halted
-  use arg boundAddress, boundPort
+  use arg boundAddress, boundPort, route
   -- "every address" is the proxy's own, as this machine sees it
   if boundAddress == "0.0.0.0" | boundAddress == "::" then boundAddress = self~remoteAddress
+  -- A private address is no use to a peer outside: see outsideAddress. But a
+  -- peer that is known to have a private one itself is inside, as the proxy
+  -- (Rony, 27/12/2026). An association's is relayAt's affair.
+  if route~command == "BIND", \privateAddress(route~address) then
+    boundAddress = outsideAddress(boundAddress, self)
   return
 halted:
   raise propagate
@@ -2153,6 +2178,12 @@ halted:
   use strict arg
   return tls
 
+/** resumed: .true if the handshake resumed an earlier session with the peer
+    (TLSOptions~resumption); .false otherwise, without TLS too. */
+::method resumed unguarded
+  use strict arg
+  return self~nResumed
+
 /** The TLS protocol in use ("TLSv1.3", "TLSv1.2"); "" without TLS. On a
     socket a TLSServerSocket accepted, whose handshake has not been made
     yet, it is made now, as peerCertificate makes it: waiting at most
@@ -2554,12 +2585,15 @@ halted:
   self~beforeHandshake(where)
   if options == .nil then options = .TLSOptions~new
   if timeout == .nil then timeout = -1
-  r = self~shakeHands(host, options, timeout)
+  r = self~shakeHands(host, options, timeout, peerPort)
   if r[1] == "OK" then do
     tls = .true
     -- TLSOptions~pin: verified as ever, the server's certificate must
     -- also be one of those pinned, before anything is sent or read
-    if options~pinned(self~nPeerCertificates) then return
+    if options~pinned(self~nPeerCertificates) then do
+      self~nSessionGood                      -- TLSOptions~resumption: only now
+      return
+    end
     self~nClose; closed = .true; st = "UNKNOWN"; desc = "UNKNOWN:"
     raise syntax 48.4 additional (failureItems("certificate is not one of those pinned" where, "", 0, "", "TLS"))
   end
@@ -2571,11 +2605,14 @@ halted:
   raise propagate
 
 -- The client's handshake itself, with host or with a proxy: the native
--- layer's last answer. timeout: -1, as long as it takes.
+-- layer's last answer. timeout: -1, as long as it takes. port: its sessions
+-- are kept by it (resumption); "", a UnixSocket's, which keeps none.
 ::method shakeHands private unguarded
   signal on halt name halted
-  use arg host, options, timeout
-  r = self~nStartTLS(host, options~settings, timeout)
+  use arg host, options, timeout, port
+  where = ""
+  if port \== "" then where = "TLS" port
+  r = self~nStartTLS(host, options~settings(where), timeout)
   fetching = .nil                            -- see RevocationFetching
   loop while r[1] == "AGAIN" | r[1] == "REVOCATION"
     if r[1] == "AGAIN" then r = self~nTLSMore(r[2])
@@ -2811,7 +2848,7 @@ halted:
   end
   else self~enterWrite(.context)
   do
-    r = self~sendAllKept(timeout)
+    r = self~sendAllKept(timeout, how == "TRY")
   finally
     self~leaveWrite(.context)
   end
@@ -3165,10 +3202,12 @@ halted:
   raise propagate
 
 -- Sends all that is kept. On a timeout, or a HALT, what did not go out stays
--- kept; on an error, it is dropped (the connection is broken).
+-- kept; on an error, it is dropped (the connection is broken). closing: close's,
+-- whose HALT loses it anyway: copying it back would only make the HALT wait
+-- (0.2 s for 200 MB on Linux, much more on a slow machine).
 ::method sendAllKept private unguarded
   expose kept
-  use arg timeout
+  use arg timeout, closing = .false
   -- how many bytes went out, and the last result counted there: in one
   -- variable, since a HALT may come between any two clauses, and what went
   -- out must not be sent again
@@ -3190,7 +3229,8 @@ halted:
   else kept = .mutableBuffer~new
   return r
 halted:
-  if r \== .nil then do                       -- else nothing went out
+  if closing then kept = .mutableBuffer~new
+  else if r \== .nil then do                  -- else nothing went out
     count = gone[1]
     if r \== gone[2], wordPos(r[1], "AGAIN TIMEOUT OK") > 0 then count += r[2]
     kept = .mutableBuffer~new(data~substr(count + 1))
@@ -3646,9 +3686,29 @@ halted:
 halted:
   raise propagate
 
+-- How many times clearSessions has been called.
+::method sessionsCleared class package unguarded
+  expose cleared
+  if \var("cleared") then return 0
+  return cleared
+
+/** clearSessions (class method): forgets the sessions that clients and
+    servers keep in this process (resumption): the next connection to each
+    server makes a full handshake. */
+::method clearSessions class
+  expose cleared
+  signal on halt name halted
+  use strict arg
+  cleared = self~sessionsCleared + 1       -- Windows' own servers: see TLSServerSocket's renew
+  self~nClearSessions
+  return
+halted:
+  raise propagate
+::method nClearSessions class private external "LIBRARY oosockets tls_clear_sessions"
+
 ::method init
   expose trusts minVersion maxVersion clientCertificate pins identities protocols lists version lastLook ocspStapling -
-         ocspMaxAge onlineRevocation onlineRevocationTimeout fetchIntermediates
+         ocspMaxAge onlineRevocation onlineRevocationTimeout fetchIntermediates resumption
   use strict arg
   trusts = .array~new                        -- each a Directory: file, password, ders; its file's state
   minVersion = "1.2"
@@ -3659,6 +3719,7 @@ halted:
   onlineRevocation = "none"
   onlineRevocationTimeout = 10
   fetchIntermediates = .true
+  resumption = .false
   pins = .array~new
   identities = .array~new                    -- file, password, names, given, der, data, staples; its file's state
   protocols = .array~new
@@ -4357,8 +4418,11 @@ halted:
 -- looked at first (refresh).
 ::method settings package
   expose minVersion maxVersion identities clientCertificate protocols lists ocspStapling ocspMaxAge onlineRevocation -
-         fetchIntermediates
+         fetchIntermediates resumption pins
   signal on halt name halted
+  use arg where = ""                         -- for its sessions: the socket's kind and, a client's, the port
+  if resumption, where \== "" then where ||= "/" || pins~makeString("L", " ")
+  else where = ""
   self~refresh
   file = ""; password = ""
   if identities~items > 0 then do
@@ -4380,7 +4444,7 @@ halted:
   end
   l = self~listSettings
   return .array~of(self~trusted, minVersion, file, password, clientCertificate, protocols~copy, ids, l[8], l[9], -
-                   ocspStapling, ocspMaxAge, onlineRevocation, (fetchIntermediates == .true)~string, maxVersion)
+                   ocspStapling, ocspMaxAge, onlineRevocation, (fetchIntermediates == .true)~string, maxVersion, where)
 halted:
   raise propagate
 
@@ -4517,6 +4581,27 @@ halted:
     raise syntax 88.927 array("fetchIntermediates", value)
   fetchIntermediates = (value == .true)
 
+/** resumption: whether a client may resume an earlier session with the same
+    server, which makes the handshake shorter: .false (the default), or .true.
+    The sessions a server gives are kept in memory, for the process, by the
+    host, the port and what these settings say: with others, or once these
+    change, a full handshake is made. The server's certificate is checked on
+    a resumed session as on any other: its dates, its name, the pins, the
+    revocation lists, the stapled response, and online; a session that is no
+    longer good is not used. No data is sent early (0-RTT). See resumed, of the
+    sockets, and clearSessions.
+    A server's (TLSServerSocket, DTLSServerSocket): whether it lets its clients
+    resume. Each server socket keeps its own sessions, in memory, at most 1000,
+    each only once its client has passed every check; the client's certificate
+    is checked again before one is used. */
+::attribute resumption get
+::attribute resumption set
+  expose resumption
+  use strict arg value
+  if value \== .true, value \== .false then
+    raise syntax 88.927 array("resumption", value)
+  resumption = (value == .true)
+
 /** The oldest TLS version accepted: "1.2" (the default) or "1.3"; not
     above maxVersion (88.917). For DTLS, DTLS's of the same number. Also as
     protocol says it ("TLSv1.3", "DTLSv1.3"), or "TLS1.3"; it reads "1.3". */
@@ -4551,7 +4636,8 @@ halted:
     Said: the versions, whom it trusts and the stapling always; the rest
     where it is set. */
 ::method string
-  expose minVersion maxVersion clientCertificate pins identities protocols lists ocspStapling onlineRevocation
+  expose minVersion maxVersion clientCertificate pins identities protocols lists ocspStapling onlineRevocation -
+         resumption
   use strict arg
   signal on novalue name plain               -- asked for before init has ended
   versions = minVersion
@@ -4567,6 +4653,7 @@ halted:
   t ||= ", stapling:" ocspStapling
   if pins~items > 0 then t ||= "," counted(pins~items, "pin")
   if protocols~items > 0 then t ||= ", protocols:" protocols~makeString("L", " ")
+  if resumption then t ||= ", resumption"
   return t
 plain:
   return "a TLSOptions"
@@ -6213,27 +6300,28 @@ halted:
   raise propagate
 
 ::method init
-  expose options version
+  expose options version cleared
   signal on halt name halted
   listening = .false
   if arg(1, "E"), arg(1)~isA(.Pointer) then do  -- adopt (P13)
     use strict arg pointer, options
-    settings = serverSettings(options, "TLSServerSocket~adopt")
+    settings = serverSettings(options, "TLSServerSocket~adopt", "TLS server")
     self~init:super(pointer)
     listening = .true
   end
   else if arg(1, "E"), arg(1)~isA(.ProxyRoute) then do   -- from viaProxy
     use strict arg route, options
-    settings = options~settings
+    settings = options~settings("TLS server")
     self~init:super(route)
   end
   else do
     use strict arg port, options, address = "", backlog = 0
-    settings = serverSettings(options, "TLSServerSocket~new")
+    settings = serverSettings(options, "TLSServerSocket~new", "TLS server")
     self~init:super(port, address, backlog)
     listening = .true
   end
   version = options~version
+  cleared = .TLSOptions~sessionsCleared
   r = self~nTLS(settings)
   if r[1] \== "OK" then do
     self~close
@@ -6270,14 +6358,17 @@ halted:
   raise propagate
 
 -- The server's context made again when its TLSOptions' files have changed,
--- or a response to staple has been fetched.
+-- or a response to staple has been fetched; or, if it resumes sessions,
+-- after clearSessions (Windows' own TLS keeps them with the context).
 ::method renew private
-  expose options version
+  expose options version cleared
   signal on halt name halted
-  v = options~version
-  if v == version then return
-  r = self~nTLS(options~settings)
-  if r[1] == "OK" then version = v
+  v = options~version; n = .TLSOptions~sessionsCleared
+  if v == version, n == cleared | \options~resumption then return
+  r = self~nTLS(options~settings("TLS server"))
+  if r[1] == "OK" then do
+    version = v; cleared = n
+  end
   return
 halted:
   raise propagate
@@ -6698,7 +6789,8 @@ halted:
     address of who sent it, not the proxy's. It lasts as long as its connection
     to the proxy: once the proxy ends it, send and receive are a SYNTAX
     condition, 48.3. A datagram that the proxy cannot deliver is lost, and
-    nobody says so; some proxies cut the long ones. connectTimeout is for the
+    nobody says so (after connect, some proxies do: "connection refused", as
+    without a proxy); some proxies cut the long ones. connectTimeout is for the
     connection to the proxy, and what is asked of it. proxy .nil: a UDPSocket
     of this machine. Or an Array of them (Network~proxiesFor's): those that are
     no SOCKS5 proxies are passed over, and the next one is tried when one
@@ -8108,6 +8200,8 @@ halted:
 ::method nPeek    private unguarded external "LIBRARY oosockets dtls_peek"
 ::method nInfo    private unguarded external "LIBRARY oosockets dtls_info"
 ::method nPeerCertificates private unguarded external "LIBRARY oosockets dtls_peer_certificates"
+::method nSessionGood private unguarded external "LIBRARY oosockets dtls_session_good"
+::method nResumed private unguarded external "LIBRARY oosockets dtls_resumed"
 ::method nStapled private unguarded external "LIBRARY oosockets dtls_stapled"
 ::method nAcceptedIssuers private unguarded external "LIBRARY oosockets dtls_accepted_issuers"
 ::method nHandshake private unguarded external "LIBRARY oosockets dtls_handshake"
@@ -8199,7 +8293,8 @@ halted:
   if handle \== "" then where = "(handle" handle || ")"
   if route \== .nil then where = where~left(where~length - 1)", through" hostAndPort(route~proxy~host, route~proxy~port)")"
   call clientStaples options, where
-  settings = options~settings
+  if handle == "" then settings = options~settings("DTLS" port)
+  else settings = options~settings           -- adopted: its port is not known yet, so it resumes none
   -- The host's lookup, within the timeout, or, without one, within
   -- Network~lookupTimeout: see "Lookups" in oosockets.cpp
   if route \== .nil then do                   -- looked up by now, or the proxy's to look up
@@ -8247,7 +8342,10 @@ halted:
       port = self~remotePort
     end
     -- TLSOptions~pin, as a TLSSocket's
-    if options~pinned(self~nPeerCertificates) then return
+    if options~pinned(self~nPeerCertificates) then do
+      self~nSessionGood
+      return
+    end
     self~nClose; closed = .true
     raise syntax 48.4 additional (failureItems("certificate is not one of those pinned" where, "", 0, "", "TLS"))
   end
@@ -8464,6 +8562,12 @@ halted:
 ::method secure unguarded
   use strict arg
   return .true
+
+/** resumed: .true if the handshake resumed an earlier session with the peer
+    (TLSOptions~resumption), as a TCPSocket's. */
+::method resumed unguarded
+  use strict arg
+  return self~nResumed
 
 /** The protocol in use ("DTLSv1.3", "DTLSv1.2"). On a client a DTLSServerSocket
     accepted, waits for its handshake to end, as peerCertificate does (at
@@ -8835,7 +8939,7 @@ halted:
     use strict arg adopted, options
     handle = adopted~handle
     port = 0; address = ""
-    settings = serverSettings(options, "DTLSServerSocket~adopt")
+    settings = serverSettings(options, "DTLSServerSocket~adopt", "DTLS server")
   end
   else do
     use strict arg port, options, address = ""
@@ -8844,7 +8948,7 @@ halted:
       raise syntax 88.903 array("port", port)
     if port < 0 | port > 65535 then
       raise syntax 88.907 array("port", 0, 65535, port)
-    settings = serverSettings(options, "DTLSServerSocket~new")
+    settings = serverSettings(options, "DTLSServerSocket~new", "DTLS server")
     port = port + 0
   end
   closed = .false; acceptTimeout = .nil
@@ -8963,7 +9067,7 @@ halted:
   if closed then return
   v = options~version
   if v == version then return
-  r = self~nRenew(options~settings)
+  r = self~nRenew(options~settings("DTLS server"))
   if r[1] == "OK" then version = v
   return
 halted:
@@ -10339,11 +10443,48 @@ halted:
   use arg control, route
   control~keepAlive = .true                  -- nothing goes on it any more, and what is in between may forget it
   address = control~boundAddress
-  if ipv4Bytes(address) \== .nil then return address
-  if address~pos(":") > 0 then return address
-  left = route~timeLeft
-  if left \== .nil then left = max(0.001, left)
-  return .Network~resolve(address, left)[1]
+  if ipv4Bytes(address) == .nil, address~pos(":") == 0 then do
+    left = route~timeLeft
+    if left \== .nil then left = max(0.001, left)
+    address = .Network~resolve(address, left)[1]
+  end
+  return outsideAddress(address, control)
+halted:
+  raise propagate
+
+-- The address a proxy has named, for its own end: a proxy in a cloud may know
+-- only its private address, and name that. From outside it is of no use, and
+-- may be somebody else's in our own network. The address we reached the proxy
+-- at is taken then, for the port it named (Rony, 26/12/2026). control is the
+-- connection to the proxy.
+::routine outsideAddress
+  signal on halt name halted
+  use arg address, control
+  if privateAddress(address), \privateAddress(control~remoteAddress) then return control~remoteAddress
+  return address
+halted:
+  raise propagate
+
+-- Whether an address is of use only inside a network, or a machine: RFC 1918's,
+-- 100.64.0.0/10 (the providers' NAT), loopback, link-local, fc00::/7.
+::routine privateAddress
+  signal on halt name halted
+  use arg text
+  parse var text text "%" .                  -- without its zone
+  b = addressBytes(text)
+  if b == .nil then return .false
+  one = b~subchar(1)~c2d; two = b~subchar(2)~c2d
+  if b~length == 4 then select
+    when one == 10 | one == 127 then return .true
+    when one == 172 then return two >= 16 & two <= 31
+    when one == 192 then return two == 168
+    when one == 169 then return two == 254
+    when one == 100 then return two >= 64 & two <= 127
+    otherwise return .false
+  end
+  if one == 252 | one == 253 then return .true
+  if one == 254 then return two >= 128 & two <= 191
+  return b == "00000000000000000000000000000001"x
 halted:
   raise propagate
 
@@ -12613,7 +12754,7 @@ halted:
 
 ::routine serverSettings
   signal on halt name halted
-  use arg options, who
+  use arg options, who, where = ""          -- where: as TLSOptions~settings takes it
   if \options~isA(.TLSOptions) then
     raise syntax 88.914 array("options", "TLSOptions")
   if options~identity == .nil then
@@ -12626,7 +12767,7 @@ halted:
   if options~clientCertificate \== "none", options~trusted~items == 0 then
     raise syntax 88.938 array('TLSOptions~clientCertificate "'options~clientCertificate'"', "the system's trusted certificates", "TLSOptions~trust with the clients' certificates or their CA")
   options~fetchStaples                       -- certificate's "fetch": what is due, now
-  return options~settings
+  return options~settings(where)
 halted:
   raise propagate
 

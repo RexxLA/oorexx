@@ -136,12 +136,16 @@ public:
     void          processInstall(RexxActivation *);
     void          install();
     bool          isTraceable();
+    // ooRexx's own code, saved with the image (CoreClasses.orx and so on)
+    inline bool   isOwnCode() { return ownCode; }
     RexxString   *getLine(size_t position);
     void          attachSource(BufferClass *s);
     void          checkRexxPackage();
 
     inline bool         needsInstallation() { return installRequired; }
     inline void         setNeedsInstallation() { installRequired = true; }
+    inline bool         isRequiresFailed() { return requiresFailed; }
+    inline void         setRequiresFailed() { requiresFailed = true; }
     inline void         install(RexxActivation *activation) { if (needsInstallation()) processInstall(activation); };
            void         setProgramName(RexxString *name);
            RexxString  *getProgramName() { return programName; }
@@ -373,12 +377,15 @@ protected:
     StringTable *annotations;             // information defined on a ::PACKAGE directive
 
     bool         installRequired;         // indicates we need to install stuff later
+    bool         requiresFailed;          // loaded by a ::REQUIRES that failed, not to be used
 
     PackageSetting packageSettings;       // the settings we use at run time.
     DirectoryClass *packageLocal;         // the .local values attached to this package
 
     PackageSetting initialPackageSettings;// the settings determined after compile() in LanguageParser::generateProgram()
     bool savedInitialPackageSettings;     // true, if initial packageSettings got saved in initialPackageSettings
+    bool ownCode;                         // see isOwnCode().  Here it uses padding: a new field must not move
+                                          // the others, which programs compiled by RexxC contain as they are
 
     // cf. documentation for Package's class method "defaultOptions"
     static wholenumber_t overrideCount;   // overrideCount: 0=no override, each non-0 override reduces it by 1
