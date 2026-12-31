@@ -72,7 +72,7 @@ protected:
 class SysServerNamedPipeConnectionManager : public ServerConnectionManager
 {
 public:
-    inline SysServerNamedPipeConnectionManager() : serverMutexHandle(NULL), ServerConnectionManager() { generatePipeName(); }
+    inline SysServerNamedPipeConnectionManager() : serverMutexHandle(NULL), listeningHandle(INVALID_HANDLE_VALUE), ServerConnectionManager() { generatePipeName(); }
     inline ~SysServerNamedPipeConnectionManager() { }
 
     bool disconnect() override;
@@ -83,10 +83,22 @@ public:
     static const char *generatePipeName();
 
 protected:
+    bool createPipeSecurity();
+    HANDLE createPipeInstance(bool first);
+
     static const char *userPipeName;  // the standard pipe name generated for each user.
     static const char *serverMutexName;  // the standard pipe name generated for each user.
 
     HANDLE serverMutexHandle;         // the handle of the mutex we create to ensure a single instance
+    HANDLE listeningHandle;           // the instance of the pipe for the next client
+
+    SECURITY_DESCRIPTOR pipeSecurity; // the owner and access control of the pipe: pipeUser and pipeAcl
+    BYTE pipeUser[SECURITY_MAX_SID_SIZE]; // the SID of the user running this process
+    union
+    {
+        ACL  acl;
+        BYTE space[sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) + SECURITY_MAX_SID_SIZE];
+    } pipeAcl;                        // room for one entry, with a SID of any size
 };
 
 #endif

@@ -1300,6 +1300,81 @@ bool SysFileSystem::setLastAccessDate(const char *name, int64_t time)
 
 
 /**
+ * Change the permissions of a file or directory. The name is looked up only
+ * once: it may be a symbolic link that somebody else changes between reading
+ * the mode and setting it, and then one file would get the mode of another.
+ *
+ * @param name   The target name.
+ * @param clear  The permissions to take away.
+ * @param set    The permissions to give.
+ *
+ * @return true if the permissions were changed, false otherwise.
+ */
+static bool changePermissions(const char *name, mode_t clear, mode_t set)
+{
+    struct stat64 buffer;
+#if !defined(ORX_WASM)
+#if defined(__linux__) && defined(O_PATH)
+    {
+        // this needs no permission for the file itself, and does not really open
+        // it. fchmod() refuses such a descriptor, but its name in /proc works.
+        AutoClose handle = open64(name, O_PATH | O_CLOEXEC);
+        if (handle == -1 || fstat64(handle, &buffer) != 0)
+        {
+            return false;
+        }
+        char handleName[64];
+        snprintf(handleName, sizeof(handleName), "/proc/self/fd/%d", (int)handle);
+        if (chmod(handleName, (buffer.st_mode & ~clear) | set) == 0)
+        {
+            return true;
+        }
+        // without /proc, go on as on the other systems
+        if (errno != ENOENT)
+        {
+            return false;
+        }
+    }
+#endif
+    // O_NONBLOCK, because opening a named pipe would wait for its other end
+    AutoClose handle = open64(name, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+    if (handle == -1)
+    {
+        // whoever can change a symbolic link can also make this fail, with a
+        // link to nothing or to a socket: only a file that may not be read
+        // goes on
+        if (errno != EACCES)
+        {
+            return false;
+        }
+        handle = open64(name, O_WRONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+    }
+    if (handle != -1)
+    {
+        return fstat64(handle, &buffer) == 0 && fchmod(handle, (buffer.st_mode & ~clear) | set) == 0;
+    }
+#endif
+    // what cannot be opened, such as a file that its owner can neither read nor
+    // write, can only be changed by name
+    if (stat64(name, &buffer) != 0)
+    {
+        return false;
+    }
+#if !defined(ORX_WASM)
+    // never take the mode from a file of somebody else, nor from one that its
+    // owner can read: that one would have been opened, so the name is now
+    // another file
+    if (buffer.st_uid != geteuid() || (buffer.st_mode & S_IRUSR) != 0)
+    {
+        errno = EPERM;
+        return false;
+    }
+#endif
+    return chmod(name, (buffer.st_mode & ~clear) | set) == 0;
+}
+
+
+/**
  * Set the read-only attribute on a file or directory.
  *
  * @param name   The target name.
@@ -1308,16 +1383,8 @@ bool SysFileSystem::setLastAccessDate(const char *name, int64_t time)
  */
 bool SysFileSystem::setFileReadOnly(const char *name)
 {
-    struct stat64 buffer;
-    if (stat64(name, &buffer) != 0)
-    {
-        return false;
-    }
-    mode_t mode = buffer.st_mode;
-
     // this really turns off the write permissions
-    mode = mode & ~(S_IWUSR | S_IWGRP | S_IWOTH);
-    return chmod(name, mode) == 0;
+    return changePermissions(name, S_IWUSR | S_IWGRP | S_IWOTH, 0);
 }
 
 
@@ -1330,18 +1397,10 @@ bool SysFileSystem::setFileReadOnly(const char *name)
  */
 bool SysFileSystem::setFileWritable(const char *name)
 {
-    struct stat64 buffer;
-    if (stat64(name, &buffer) != 0)
-    {
-        return false;
-    }
-    mode_t mode = buffer.st_mode;
     // only the owner gets write permission: opening the file to its group or to
     // everybody is never what clearing the read-only attribute asks for (and
     // the name may be a symbolic link that somebody else has made)
-    mode = mode | S_IWUSR;
-
-    return chmod(name, mode) == 0;
+    return changePermissions(name, 0, S_IWUSR);
 }
 
 
@@ -1623,15 +1682,16 @@ int copyFileDereferenceSymbolicLinks(const char *fromFile, const char *toFile, b
         return EEXIST;
     }
 
-    // the from file must exist
-    struct stat64 fromStat;
-    if (stat64(fromFile, &fromStat) == -1)
+    // the from file must exist and we must be able to open it for reading
+    AutoClose fromHandle = open64(fromFile, O_RDONLY);
+    if (fromHandle == -1)
     {
         return errno;
     }
-    // and we must be abl to open it for reading
-    AutoClose fromHandle = open64(fromFile, O_RDONLY);
-    if (fromHandle == -1)
+    // from here on, ask the open files and not their names: somebody else may
+    // give a name to another file while we are copying
+    struct stat64 fromStat;
+    if (fstat64(fromHandle, &fromStat) == -1)
     {
         return errno;
     }
@@ -1678,23 +1738,24 @@ int copyFileDereferenceSymbolicLinks(const char *fromFile, const char *toFile, b
         }
     }
 
-    if (fromHandle.close() == -1)
-    {
-        return errno;
-    }
-    if (toHandle.close() == -1)
-    {
-        return errno;
-    }
     // if asked to preserve the timestamps, then
     // copy the stat information from the from file.
     // NB, the access time is the last access before this copy operation.
     if (preserveTimestamps)
     {
+#if defined(ORX_WASM)
         struct utimbuf timebuf;
         timebuf.actime = fromStat.st_atime;
         timebuf.modtime = fromStat.st_mtime;
         utime(toFile, &timebuf);
+#else
+        struct timespec times[2];
+        times[0].tv_sec = fromStat.st_atime;
+        times[0].tv_nsec = 0;
+        times[1].tv_sec = fromStat.st_mtime;
+        times[1].tv_nsec = 0;
+        futimens(toHandle, times);
+#endif
     }
 
     // if we created this file or preserveMode was specified,
@@ -1703,7 +1764,20 @@ int copyFileDereferenceSymbolicLinks(const char *fromFile, const char *toFile, b
     // program that runs as that user.
     if (toFileCreated || preserveMode)
     {
+#if defined(ORX_WASM)
         chmod(toFile, fromStat.st_mode & ~(S_ISUID | S_ISGID));
+#else
+        fchmod(toHandle, fromStat.st_mode & ~(S_ISUID | S_ISGID));
+#endif
+    }
+
+    if (fromHandle.close() == -1)
+    {
+        return errno;
+    }
+    if (toHandle.close() == -1)
+    {
+        return errno;
     }
     return 0;
 }

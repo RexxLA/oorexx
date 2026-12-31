@@ -151,6 +151,11 @@ RexxInternalObject *MethodDictionary::copy()
     newObj->contents = (HashContents *)contents->copy();
     newObj->scopeList = (ArrayClass *)scopeList->copy();
     newObj->scopeOrders = (IdentityTable *)scopeOrders->copy();
+    // the copy adds and removes its own SETMETHOD methods from here on
+    if (instanceMethods != OREF_NULL)
+    {
+        newObj->instanceMethods = (StringTable *)instanceMethods->copy();
+    }
     return newObj;
 }
 
@@ -408,9 +413,9 @@ void MethodDictionary::addInstanceMethod(RexxString *name, MethodClass *method)
  * Merge a collection of methods into our object instance
  * behaviour.
  *
- * @param source The source method dictionary.
+ * @param source The source method dictionary, or table of methods.
  */
-void MethodDictionary::addInstanceMethods(MethodDictionary *source)
+void MethodDictionary::addInstanceMethods(StringHashCollection *source)
 {
     HashContents::TableIterator iterator = source->iterator();
 

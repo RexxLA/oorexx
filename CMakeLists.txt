@@ -691,6 +691,15 @@ macro(create_install_symlink target)
                  DESTINATION ${INSTALL_LIB_DIR}
          )
       endforeach(loop_var)
+
+      # On OpenBSD CMake does not install the unversioned link, which is the target
+      # of the links above, and which the "portable" build target looks for
+      if (CMAKE_SYSTEM_NAME STREQUAL "OpenBSD")
+         install(FILES ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/${targetName}
+                 COMPONENT Core
+                 DESTINATION ${INSTALL_LIB_DIR}
+         )
+      endif ()
    endif ()
 endmacro(create_install_symlink)
 
@@ -2045,6 +2054,7 @@ copy_build_file(dateparser.cls   ${build_extensions_dateparser_dir})
 copy_build_file(socket.cls       ${build_extensions_rxsock_dir})
 copy_build_file(streamsocket.cls ${build_extensions_rxsock_dir})
 copy_build_file(oosockets.cls      ${build_extensions_sockets_dir})
+copy_build_file(pac.cls            ${build_extensions_sockets_dir})
 copy_build_file(mime.cls         ${build_extensions_rxsock_dir})
 copy_build_file(smtp.cls         ${build_extensions_rxsock_dir})
 copy_samples_file(cmdhandlers.cls   ${build_samples_dir})
@@ -2114,6 +2124,7 @@ add_custom_target(class_files ALL DEPENDS
     ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/socket.cls
     ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/streamsocket.cls
     ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/oosockets.cls
+    ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/pac.cls
     ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/mime.cls
     ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/smtp.cls
     ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/dateparser.cls
@@ -2149,6 +2160,7 @@ install(FILES ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/dateparser.cls COMPONENT Core DE
 install(FILES ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/socket.cls COMPONENT Core DESTINATION ${INSTALL_CLS_DIR})
 install(FILES ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/streamsocket.cls COMPONENT Core DESTINATION ${INSTALL_CLS_DIR})
 install(FILES ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/oosockets.cls COMPONENT Core DESTINATION ${INSTALL_CLS_DIR})
+install(FILES ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/pac.cls COMPONENT Core DESTINATION ${INSTALL_CLS_DIR})
 install(FILES ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/mime.cls COMPONENT Core DESTINATION ${INSTALL_CLS_DIR})
 install(FILES ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/smtp.cls COMPONENT Core DESTINATION ${INSTALL_CLS_DIR})
 # technically a sample, but this is so useful we add it to the binary dir
